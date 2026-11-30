@@ -51,10 +51,15 @@ def is_remote_uri(db_uri: str) -> bool:
 
 
 def db_uri_for_table(table_name: str) -> str:
-    """Return the database hosting a canonical landing/serving table name."""
+    """Return the database hosting a canonical landing/serving/stats table."""
     if table_name in (DEFAULT_LANDING_TABLE, TEST_LANDING_TABLE):
         return DEFAULT_LANDING_DB_URI
-    if table_name in (DEFAULT_SERVING_TABLE, TEST_SERVING_TABLE):
+    if table_name in (
+        DEFAULT_SERVING_TABLE,
+        TEST_SERVING_TABLE,
+        DEFAULT_SESSION_TRAJECTORY_METRICS_TABLE,
+        DEFAULT_CATEGORY_TRAJECTORY_STATS_TABLE,
+    ):
         return DEFAULT_SERVING_DB_URI
     raise ValueError(
         f"Unknown trajectory table {table_name!r}; cannot resolve its database"

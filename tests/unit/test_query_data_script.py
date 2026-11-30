@@ -72,6 +72,17 @@ def test_resolve_db_uri_uses_env_config_database(monkeypatch):
     assert query_data._uses_latest_snapshot_by_default("env_test") is True
 
 
+def test_resolve_db_uri_uses_serving_database_for_trajectory_stats():
+    assert (
+        query_data._resolve_db_uri("wt_session_trajectory_metrics", None)
+        == "s3://wt-data-platform"
+    )
+    assert (
+        query_data._resolve_db_uri("wt_category_trajectory_stats", None)
+        == "s3://wt-data-platform"
+    )
+
+
 def test_resolve_db_uri_respects_explicit_database(monkeypatch):
     monkeypatch.setenv("WT_SDK_ENV_CONFIG_DB_URI", "s3://env-config-db")
 
