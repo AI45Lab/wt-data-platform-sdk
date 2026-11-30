@@ -1829,6 +1829,45 @@ def test_serving_upsert_batch_uses_one_publish_time(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("legacy_blob_manifest", [None, []])
+def test_serving_upsert_does_not_revalidate_constructed_legacy_records(
+    monkeypatch, legacy_blob_manifest
+):
+    fake_session = FakeSession(attach_df_timing=False)
+    monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
+    monkeypatch.setattr(sdk_time, "now_ms", lambda: 1_900_000_000_456)
+    client = WTGatewayClient(
+        GatewayConfig(
+            tables=TableConfig(serving_table="serving_test"),
+            serving_only=True,
+        )
+    )
+    record = ServingRecord.model_construct(
+        dataset_type="RL",
+        id="legacy-serving",
+        created_at=100,
+        job_id="dataset#harness",
+        sub_job_id="dataset#harness",
+        dt=None,
+        source_updated_at=None,
+        serving_updated_at=123,
+        messages='{"image_url":{"url":"s3://legacy/blob"}}',
+        blob_manifest=legacy_blob_manifest,
+        tags=[],
+    )
+
+    client.upsert_serving_batch([record])
+
+    stored = fake_session.rows["serving_test"][0]
+    assert pd.isna(stored["dt"])
+    assert pd.isna(stored["source_updated_at"])
+    if legacy_blob_manifest is None:
+        assert pd.isna(stored["blob_manifest"])
+    else:
+        assert list(stored["blob_manifest"]) == []
+    assert stored["serving_updated_at"] == 1_900_000_000_456
+
+
 def test_serving_upsert_batch_validates_job_id_duplicate_ids_and_empty_input(monkeypatch):
     fake_session = FakeSession(attach_df_timing=False)
     monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)

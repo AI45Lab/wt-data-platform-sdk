@@ -924,7 +924,10 @@ class WTGatewayClient:
             to_arrow = landing_batch_to_arrow
         else:
             normalized_records = self._with_serving_publish_time(source_records)
-            batch = ServingRecordBatch(records=normalized_records)
+            # Records are already validated, or deliberately model_construct-ed
+            # by migration tools. Do not re-run model validators and regenerate
+            # explicitly preserved legacy dt/timestamps/blob_manifest values.
+            batch = ServingRecordBatch.model_construct(records=normalized_records)
             to_arrow = serving_batch_to_arrow
 
         if partial_columns is not None:
