@@ -7,6 +7,7 @@ from typing import Iterable, Mapping, Optional
 import dldb
 import pandas as pd
 import pyarrow as pa
+from dldb.utils import stable_hash
 
 from wt_sdk.config import (
     DEFAULT_CATEGORY_TRAJECTORY_STATS_TABLE,
@@ -82,6 +83,47 @@ class TrajectoryStatsStore:
         )
         return _frame_records(frame)
 
+    def list_session_rows_for_job(self, job_id: str) -> list[dict[str, object]]:
+        """Read one exact job from its HASH bucket without scanning other jobs."""
+        job_id = _required_job_id(job_id)
+        self._verify_table(
+            self.session_table,
+            SESSION_TRAJECTORY_METRICS_SCHEMA,
+            partition_column=SESSION_TRAJECTORY_METRICS_PARTITION_COLUMN,
+            partition_type=SESSION_TRAJECTORY_METRICS_PARTITION_TYPE,
+            partitions=SESSION_TRAJECTORY_METRICS_PARTITIONS,
+        )
+        bucket = stable_hash(job_id) % SESSION_TRAJECTORY_METRICS_PARTITIONS
+        try:
+            frame = self.session.filter(
+                self.session_table,
+                query=f"job_id = '{_escape_sql(job_id)}'",
+                limit=None,
+                checkout_latest=True,
+                partitions=[bucket],
+            )
+        except ValueError as exc:
+            message = str(exc).lower()
+            if "partition" in message and "does not exist" in message:
+                return []
+            raise
+        return _frame_records(frame)
+
+    def delete_session_rows_for_job(self, job_id: str) -> None:
+        """Delete only rows whose job_id exactly equals the supplied value."""
+        job_id = _required_job_id(job_id)
+        self._verify_table(
+            self.session_table,
+            SESSION_TRAJECTORY_METRICS_SCHEMA,
+            partition_column=SESSION_TRAJECTORY_METRICS_PARTITION_COLUMN,
+            partition_type=SESSION_TRAJECTORY_METRICS_PARTITION_TYPE,
+            partitions=SESSION_TRAJECTORY_METRICS_PARTITIONS,
+        )
+        self.session.delete(
+            self.session_table,
+            f"job_id = '{_escape_sql(job_id)}'",
+        )
+
     def list_category_rows(self) -> list[dict[str, object]]:
         self._verify_table(self.category_table, CATEGORY_TRAJECTORY_STATS_SCHEMA)
         frame = self.session.filter(
@@ -91,6 +133,52 @@ class TrajectoryStatsStore:
             checkout_latest=True,
         )
         return _frame_records(frame)
+
+    def get_session_metrics(
+        self, job_id: str, session_id: str
+    ) -> Optional[dict[str, object]]:
+        """Return one session's metrics, reading only its HASH bucket."""
+        if not isinstance(job_id, str) or not isinstance(session_id, str):
+            raise ValueError("job_id and session_id must be strings")
+        job_id = job_id.strip()
+        session_id = session_id.strip()
+        if not job_id or not session_id:
+            raise ValueError("job_id and session_id must not be blank")
+
+        self._verify_table(
+            self.session_table,
+            SESSION_TRAJECTORY_METRICS_SCHEMA,
+            partition_column=SESSION_TRAJECTORY_METRICS_PARTITION_COLUMN,
+            partition_type=SESSION_TRAJECTORY_METRICS_PARTITION_TYPE,
+            partitions=SESSION_TRAJECTORY_METRICS_PARTITIONS,
+        )
+        bucket = stable_hash(job_id) % SESSION_TRAJECTORY_METRICS_PARTITIONS
+        query = (
+            f"job_id = '{_escape_sql(job_id)}' AND "
+            f"session_id = '{_escape_sql(session_id)}'"
+        )
+        try:
+            frame = self.session.filter(
+                self.session_table,
+                query=query,
+                columns=[
+                    "job_id",
+                    "session_id",
+                    "total_tokens",
+                    "total_steps",
+                    "tool_calls",
+                ],
+                limit=1,
+                checkout_latest=True,
+                partitions=[bucket],
+            )
+        except ValueError as exc:
+            message = str(exc).lower()
+            if "partition" in message and "does not exist" in message:
+                return None
+            raise
+        records = _frame_records(frame)
+        return records[0] if records else None
 
     def upsert_session_rows(
         self,
@@ -212,6 +300,12 @@ def _none_if_missing(value):
     except (TypeError, ValueError):
         pass
     return value
+
+
+def _required_job_id(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("job_id must be a non-empty string")
+    return value.strip()
 
 
 def _category_key(key) -> CategoryKey:

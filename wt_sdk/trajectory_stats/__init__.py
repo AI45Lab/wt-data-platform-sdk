@@ -9,6 +9,7 @@ from .schemas import (
     SESSION_TRAJECTORY_METRICS_UPSERT_KEYS,
 )
 from .session_metrics import compute_session_metrics
+from .store import TrajectoryStatsStore
 
 __all__ = [
     "CATEGORY_TRAJECTORY_STATS_SCHEMA",
@@ -16,6 +17,7 @@ __all__ = [
     "SESSION_TRAJECTORY_METRICS_SCHEMA",
     "SESSION_TRAJECTORY_METRICS_UPSERT_KEYS",
     "DeliveryCategory",
+    "TrajectoryStatsStore",
     "aggregate_category_metrics",
     "compute_session_metrics",
     "parse_delivery_category",
