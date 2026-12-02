@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from scripts.trajectory_stats import refresh_job_trajectory_stats as script
@@ -6,7 +8,7 @@ from wt_sdk.trajectory_stats.service import TrajectoryStatsUpdate
 JOB_ID = "selfdev#claudecode#glm-5.3#exploit#20261126#max#batch2_usable#21287#003"
 
 
-def _install_fakes(monkeypatch, result):
+def _install_fakes(monkeypatch, result, serving_rows=None):
     clients = []
     stores = []
     service_calls = []
@@ -15,7 +17,12 @@ def _install_fakes(monkeypatch, result):
         def __init__(self, config):
             self.config = config
             self.closed = False
+            self.queries = []
             clients.append(self)
+
+        def query_data(self, **kwargs):
+            self.queries.append(kwargs)
+            return list(serving_rows or [])
 
         def close(self):
             self.closed = True
@@ -74,6 +81,40 @@ def test_refresh_job_uses_production_service_and_closes_resources(monkeypatch, c
     assert "updated 1107 session rows" in output
     assert "upserted 1 categories" in output
     assert "deleted 0 stale categories" in output
+
+
+def test_refresh_job_rejects_legacy_migrated_rows_before_opening_stats(
+    monkeypatch,
+):
+    clients, stores, service_calls = _install_fakes(
+        monkeypatch,
+        TrajectoryStatsUpdate(),
+        serving_rows=[
+            {
+                "meta_json": json.dumps(
+                    {"dataset": "legacy", "is_from_legacy_db": True}
+                )
+            }
+        ],
+    )
+
+    with pytest.raises(ValueError, match="legacy-migrated serving rows"):
+        script.refresh_job(JOB_ID)
+
+    assert stores == []
+    assert service_calls == []
+    assert clients[0].closed is True
+    assert clients[0].queries == [
+        {
+            "filter_query": f"job_id = '{JOB_ID}'",
+            "columns": ["meta_json"],
+            "limit": 1,
+            "partition": JOB_ID,
+            "checkout_latest": True,
+            "table": "wt_serving",
+            "deserialize_json": False,
+        }
+    ]
 
 
 def test_refresh_job_empty_delivered_set_returns_zero_update(monkeypatch, capsys):

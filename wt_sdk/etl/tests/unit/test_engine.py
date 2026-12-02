@@ -315,6 +315,9 @@ def test_incremental_serving_run_commits_checkpoint_after_upsert():
     assert summary.discovery_rows == 2
     assert summary.sessions_processed == 1
     assert summary.serving_rows_upserted == 2
+    assert summary.delivered_sessions == {
+        SessionKey(rows[0]["job_id"], rows[0]["session_id"])
+    }
     assert set(client.serving) == {"row-1", "row-2"}
     checkpoint = _checkpoint(store, pipeline)
     assert checkpoint.committed_until_ms == 5_000
@@ -642,6 +645,7 @@ def test_serving_job_discovery_and_load_read_only_trainable_rows():
     assert summary.sessions_processed == 2
     assert summary.source_rows == 2
     assert summary.selected_rows == 2
+    assert summary.delivered_sessions == set()
     assert len(client.query_calls) == 2
     discovery, batch_load = client.query_calls
     assert "is_trainable = true" in discovery["filter_query"]
@@ -671,6 +675,10 @@ def test_explicit_serving_session_with_no_trainable_rows_is_successful_noop():
     assert summary.source_rows == 0
     assert summary.selected_rows == 0
     assert summary.serving_rows_upserted == 0
+    assert summary.successful_sessions == {
+        SessionKey(row["job_id"], row["session_id"])
+    }
+    assert summary.delivered_sessions == set()
     assert client.serving == {}
     assert "is_trainable = true" in client.query_calls[0]["filter_query"]
 
@@ -1026,6 +1034,10 @@ def test_serving_sink_batch_is_bounded_and_preserves_partial_progress():
     assert client.calls == 2
     assert set(client.serving) == {"row-0", "row-1"}
     assert summary.serving_rows_upserted == 2
+    assert summary.delivered_sessions == {
+        SessionKey(rows[0]["job_id"], "session-0"),
+        SessionKey(rows[1]["job_id"], "session-1"),
+    }
     assert summary.successful_rows == 2
     assert summary.failed_rows == 1
     assert summary.failures[0].record_id == "row-2"

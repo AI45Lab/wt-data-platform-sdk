@@ -842,6 +842,7 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
         SessionKey("job-a", "s2"),
         SessionKey("job-a", "s1"),
     }
+    delivered_sessions = {SessionKey("job-a", "s1")}
     summary = RunSummary(
         pipeline_name=pipeline.name,
         pipeline_version=pipeline.version,
@@ -850,6 +851,7 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
         serving_rows_upserted=2,
         job_ids={"job-a"},
         successful_sessions=successful_sessions,
+        delivered_sessions=delivered_sessions,
     )
     stats_result = {
         "sessions_updated": 2,
@@ -913,7 +915,7 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
     )
 
     assert run_module.main() == (1 if stats_error else 0)
-    assert captured["session_keys"] is successful_sessions
+    assert captured["session_keys"] is delivered_sessions
     payload = json.loads(capsys.readouterr().out)[0]
     assert payload["trajectory_stats"] == (None if stats_error else stats_result)
     if stats_error:

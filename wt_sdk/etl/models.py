@@ -82,6 +82,8 @@ class RunSummary:
     job_ids: set[str] = field(default_factory=set)
     dirty_sessions: set[SessionKey] = field(default_factory=set)
     successful_sessions: set[SessionKey] = field(default_factory=set)
+    # Sessions with at least one serving row successfully upserted in this run.
+    delivered_sessions: set[SessionKey] = field(default_factory=set)
     # Job splitting: shards touched by this run and their per-shard outcome.
     sub_job_ids: set[str] = field(default_factory=set)
     successful_sub_job_ids: set[str] = field(default_factory=set)
@@ -110,6 +112,12 @@ class RunSummary:
             self.successful_sessions.add(result.session_key)
         self.landing_rows_updated += len(result.landing_patches)
         self.serving_rows_upserted += len(result.serving_records)
+        if (
+            self.mode is PipelineMode.SERVING
+            and result.serving_records
+            and not dry_run
+        ):
+            self.delivered_sessions.add(result.session_key)
         if result.landing_patches and not dry_run:
             self.dirty_sessions.add(result.session_key)
 
@@ -152,6 +160,7 @@ class RunSummary:
         self.job_ids.update(other.job_ids)
         self.dirty_sessions.update(other.dirty_sessions)
         self.successful_sessions.update(other.successful_sessions)
+        self.delivered_sessions.update(other.delivered_sessions)
         self.sub_job_ids.update(other.sub_job_ids)
         self.successful_sub_job_ids.update(other.successful_sub_job_ids)
         self.failed_sub_job_ids.update(other.failed_sub_job_ids)

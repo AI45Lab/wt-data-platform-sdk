@@ -1451,6 +1451,27 @@ def test_serving_ingest_stamps_copy_and_preserves_source_time(monkeypatch):
     assert [record.serving_updated_at for record in records] == [99, 99]
 
 
+def test_landing_ingest_validates_shard_binding_without_changing_valid_writes(
+    monkeypatch,
+):
+    fake_session = FakeSession(attach_df_timing=False)
+    monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
+    client = WTGatewayClient(GatewayConfig(tables=TableConfig(landing_table="landing_test")))
+    invalid = _make_landing_record().model_copy(
+        update={"sub_job_id": "another-job#shard-1"}
+    )
+
+    with pytest.raises(ValueError, match="landing ingest requires sub_job_id"):
+        client.ingest_landing(invalid)
+    assert fake_session.rows == {}
+
+    valid = _make_landing_record().model_copy(
+        update={"sub_job_id": "job-123#shard-1"}
+    )
+    client.ingest_landing(valid)
+    assert fake_session.rows["landing_test"][0]["sub_job_id"] == "job-123#shard-1"
+
+
 def test_landing_ingest_enforces_null_serving_time_without_mutating_input(monkeypatch):
     fake_session = FakeSession(attach_df_timing=False)
     monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)

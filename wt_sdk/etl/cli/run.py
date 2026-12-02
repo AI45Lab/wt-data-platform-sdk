@@ -556,12 +556,12 @@ def main() -> int:
                 and table_config.profile == "production"
                 and not args.dry_run
                 and not unexpected_failure
-                and summary.successful_sessions
+                and summary.delivered_sessions
             ):
                 try:
                     trajectory_stats = _run_trajectory_stats_update(
                         client,
-                        summary.successful_sessions,
+                        summary.delivered_sessions,
                     )
                 except Exception as exc:
                     summary.add_failure(

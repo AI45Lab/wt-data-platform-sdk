@@ -581,6 +581,8 @@ class WTGatewayClient:
             logger.warning(f"Empty record batch, skipping ingestion to {table}")
             return
 
+        self._validate_shard_bindings(record_or_batch, operation=f"{table} ingest")
+
         if table == "landing":
             record_or_batch = self._without_serving_publish_time(record_or_batch)
         else:
@@ -702,6 +704,30 @@ class WTGatewayClient:
         return normalized
 
     @staticmethod
+    def _validate_shard_bindings(records, *, operation: str) -> None:
+        """Reject rows whose explicit shard cannot belong to their parent job."""
+        source_records = records.records if hasattr(records, "records") else records
+        if not isinstance(source_records, list):
+            source_records = [source_records]
+
+        invalid_sub_job_ids = []
+        for record in source_records:
+            sub_job_id = str(getattr(record, "sub_job_id", None) or "").strip()
+            if not sub_job_id:
+                invalid_sub_job_ids.append(f"{record.id}: sub_job_id missing")
+            elif sub_job_id != record.job_id and not sub_job_id.startswith(f"{record.job_id}#"):
+                invalid_sub_job_ids.append(
+                    f"{record.id}: sub_job_id {sub_job_id!r} must equal job_id "
+                    f"{record.job_id!r} or start with {f'{record.job_id}#'!r}"
+                )
+        if invalid_sub_job_ids:
+            raise ValueError(
+                f"{operation} requires sub_job_id == job_id or "
+                f"'{{job_id}}#{{suffix}}' for every record; "
+                f"invalid: {'; '.join(invalid_sub_job_ids)}"
+            )
+
+    @staticmethod
     def _validate_upsert_records(
         records: Union[List[Any], Any],
         *,
@@ -724,27 +750,8 @@ class WTGatewayClient:
                 f"missing for IDs: {', '.join(missing_job_ids)}"
             )
 
-        # Job splitting: every row must carry a shard id, and it must route
-        # back to its own job — either the self-referencing job_id (non-split
-        # tasks, backfilled by the record model) or "{job_id}#{suffix}".
-        # This guards the invariant that job_id is always the full task id
-        # and never a shard id.
-        invalid_sub_job_ids = []
-        for record in source_records:
-            sub_job_id = str(getattr(record, "sub_job_id", None) or "").strip()
-            if not sub_job_id:
-                invalid_sub_job_ids.append(f"{record.id}: sub_job_id missing")
-            elif sub_job_id != record.job_id and not sub_job_id.startswith(f"{record.job_id}#"):
-                invalid_sub_job_ids.append(
-                    f"{record.id}: sub_job_id {sub_job_id!r} must equal job_id "
-                    f"{record.job_id!r} or start with {record.job_id + '#'!r}"
-                )
-        if invalid_sub_job_ids:
-            raise ValueError(
-                f"{operation} requires sub_job_id == job_id or "
-                f"'{{job_id}}#{{suffix}}' for every record; "
-                f"invalid: {'; '.join(invalid_sub_job_ids)}"
-            )
+        # Job splitting: ingest and upsert share the same shard-parent invariant.
+        WTGatewayClient._validate_shard_bindings(source_records, operation=operation)
 
         missing_keys = []
         for record in source_records:
