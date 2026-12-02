@@ -18,28 +18,56 @@ data enters existing indexes:
 
 ```bash
 python scripts/ops/maintain_table_indexes.py \
-  --table wind_tunnel_landing --all-partitions
+  --table wt_landing --all-partitions
 python scripts/ops/maintain_table_indexes.py \
-  --table wind_tunnel_serving --all-partitions
+  --table wt_serving --all-partitions
 ```
 
-The separate, unpartitioned environment-config tables have their own maintenance
-command and automatically resolve `WT_SDK_ENV_CONFIG_DB_URI` (default
-`s3://wind-tunnel-env-config`). The command defaults to `env_config_test`;
-production must be selected explicitly:
+To clean old versions without index work or full optimize with dldb>=1.1.11,
+select one or more buckets explicitly and pass `--cleanup-only`:
+
+```bash
+python scripts/ops/maintain_table_indexes.py \
+  --table wt_landing --partition job-123 \
+  --cleanup-only --cleanup-older-than-hours 24
+python scripts/ops/maintain_table_indexes.py \
+  --table wt_serving --partition job-123 \
+  --cleanup-only --cleanup-older-than-hours 24
+```
+
+This mode calls dldb `cleanup_old_versions()` directly for every resolved
+bucket. It does not inspect/create indexes, collect coverage, compact fragments,
+or refresh indexes, so it supplements rather than replaces the daily full
+`optimize()` maintenance. `--all-partitions` is also supported; retention
+defaults to 24 hours.
+
+The separate environment-config tables have their own maintenance command and
+automatically resolve `WT_SDK_ENV_CONFIG_DB_URI` (default: the GPFS env-config
+path). They are HASH(job_id)-partitioned with
+per-bucket indexes, so the command iterates materialized buckets. Like the SDK's
+landing and serving tables, the default env table is selected by
+`WT_SDK_PROFILE` (falling back to test). An explicit table name overrides the
+profile for operational commands:
 
 ```bash
 python scripts/ops/maintain_env_config_indexes.py --dry-run
 python scripts/ops/maintain_env_config_indexes.py
 python scripts/ops/maintain_env_config_indexes.py \
-  --profile production --dry-run
+  --table wt_env_config --dry-run
+python scripts/ops/maintain_env_config_indexes.py \
+  --table wt_env_config --cleanup-only --dry-run
+python scripts/ops/maintain_env_config_indexes.py \
+  --table wt_env_config --cleanup-only --cleanup-older-than-hours 24
 ```
 
 It creates missing indexes configured in
 `wt_sdk/core/evaluation_env_schema.py`, then calls dldb's full `optimize()` to
 compact fragments, clean old versions according to dldb's retention policy,
 and refresh index coverage. Pass `--no-optimize` only to create missing indexes
-without the full maintenance pass.
+without the full maintenance pass. `--cleanup-only` instead calls only
+`cleanup_old_versions()` on every materialized bucket (or the whole legacy
+unpartitioned table), without index inspection/creation, coverage collection, or
+full optimize. Combining it with `--dry-run` only reports the targets.
 
 Initialize or recreate the test table only after reviewing the dry-run. The
 same command can target production only with an explicit profile:
@@ -56,20 +84,24 @@ script. For local development:
 
 ```bash
 set -a && source .env && set +a
-python scripts/inspect/query_data.py --table v2_landing_test --count
+python scripts/inspect/query_data.py --table landing_test --count
 ```
 
 ### HASH Partition Fragment and Index Status
 
 Inspect dldb's aggregate fragment statistics and per-index row coverage for
 selected HASH buckets, or scan all logical buckets. The command is read-only;
-expected index names and types come from `wt_sdk/core/schemas.py`:
+expected index names and types come from `wt_sdk/core/schemas.py` (env-config
+tables use `wt_sdk/core/evaluation_env_schema.py` and resolve
+`WT_SDK_ENV_CONFIG_DB_URI` automatically):
 
 ```bash
 python scripts/inspect/show_partition_status.py \
-  --table v2_landing_test --partition 34 --partition 94
+  --table landing_test --partition 34 --partition 94
 python scripts/inspect/show_partition_status.py \
-  --table wind_tunnel_landing --all-partitions
+  --table wt_landing --all-partitions
+python scripts/inspect/show_partition_status.py \
+  --table env_test --all-partitions
 ```
 
 Add `--show-all-indexes` to print the coverage of every existing index. Without
@@ -81,7 +113,7 @@ The summary columns are:
 
 | Column | Meaning |
 | --- | --- |
-| `BUCKET` | HASH bucket number, calculated as `stable_hash(job_id) % partitions`. |
+| `BUCKET` | HASH bucket number, calculated as `stable_hash(<partition-column value>) % partitions`; the partition column is `sub_job_id` for landing and `job_id` for serving. |
 | `STATE` | Combined bucket health classification described below. |
 | `ROWS` | Number of live rows in the latest physical-table version. |
 | `VER` | Current Lance version number for the physical bucket table. |
@@ -116,7 +148,7 @@ merge with it. `unmaterialized` is normally an unused bucket rather than a
 maintenance problem.
 
 External users can export production serving rows as sharded JSONL files with
-the stateless delivery command. It targets `wind_tunnel_serving` by default,
+the stateless delivery command. It targets `wt_serving` by default,
 writes 1,000 rows per file, and excludes the frontend-only `search_text` column
 unless it is explicitly requested. Pass `--table serving_test` for integration
 validation:
@@ -141,17 +173,17 @@ combinations.
 
 ```bash
 python scripts/inspect/query_data.py \
-  --table wind_tunnel_landing \
+  --table wt_landing \
   --query "job_id LIKE '%panjia%' AND is_trainable = true" \
   --columns "id,job_id,session_id,step_id" \
   --output ./artifacts/panjia_rows.json
 
 python scripts/inspect/query_data.py \
-  --table wind_tunnel_landing \
+  --table wt_landing \
   --distinct job_id
 
 python scripts/inspect/query_data.py \
-  --table wind_tunnel_landing \
+  --table wt_landing \
   --query "job_id = 'job-001'" \
   --distinct session_id \
   --count
@@ -235,40 +267,40 @@ snapshot:
 
 ```bash
 python scripts/inspect/query_data.py \
-  --table env_config_test \
+  --table env_test \
   --query "job_id = 'job-001'" \
   --columns "id,job_id,env_id,env_name,group_id,finished"
 
 python scripts/inspect/query_data.py \
-  --table evaluation_env_config \
+  --table wt_env_config \
   --query "job_id = 'job-001'" \
   --output ./artifacts/job_001_env_configs.json
 ```
 
 Production-changing commands require their own explicit confirmation flags.
 
-Use `cleanup_data.py` for filtered deletes. `env_config_test` and
-`evaluation_env_config`
-automatically use `WT_SDK_ENV_CONFIG_DB_URI`; landing and serving tables use
-`WT_SDK_DB_URI` unless `--db-uri` is supplied. For the four active
+Use `cleanup_data.py` for filtered deletes. Env-config tables automatically use
+`WT_SDK_ENV_CONFIG_DB_URI`; landing tables resolve to the GPFS landing database
+and serving tables to S3 `s3://wt-data-platform` from the table name, unless
+`--db-uri` is supplied. For the active
 landing/serving tables, exact `job_id = '...'` filters use SDK HASH bucket
 pruning and dry-runs read only lightweight preview/count columns:
 
 ```bash
 python scripts/ops/cleanup_data.py \
-  --table env_config_test \
+  --table env_test \
   --query "job_id = 'gateway'" \
   --dry-run
 
 python scripts/ops/cleanup_data.py \
-  --table v2_landing_test \
+  --table landing_test \
   --query "job_id = 'gateway'" \
   --dry-run
 ```
 
 To remove the same exact job IDs from all three tables in one environment, use
 `cleanup_production_job_ids.py`. It checks
-`evaluation_env_config`, `wind_tunnel_landing`, and `wind_tunnel_serving`
+`wt_env_config`, `wt_landing`, and `wt_serving`
 independently for the production profile; a table with no matching rows is
 logged and skipped. The default profile is production and the default mode is
 a read-only preview, while deletion requires both explicit flags:
@@ -286,9 +318,8 @@ python scripts/ops/cleanup_production_job_ids.py \
 
 The job-id file contains one exact value per line; blank lines and lines
 starting with `#` are ignored. For real validation against disposable test
-tables, pass `--profile test`; this selects `env_config_test`,
-`v2_landing_test`, and `serving_test` and never touches production or legacy
-tables:
+tables, pass `--profile test`; this selects `env_test`,
+`landing_test`, and `serving_test` and never touches production tables:
 
 ```bash
 python scripts/ops/cleanup_production_job_ids.py \
@@ -298,10 +329,10 @@ python scripts/ops/cleanup_production_job_ids.py \
 ```
 
 To remove stale production environment-config rows, use the dedicated
-anti-join command. It compares only `evaluation_env_config` with the current
-production `wind_tunnel_landing` job-id set; it does not read the historical
-`wind_tunnel_landing_legacy` table or any test table. Rows with a NULL/blank
-`job_id` are reported but never deleted. The default is a read-only preview:
+anti-join command. It compares only `wt_env_config` with the current
+production `wt_landing` job-id set; it does not read any test table. Rows with
+a NULL/blank `job_id` are reported but never deleted. The default is a
+read-only preview:
 
 ```bash
 python scripts/ops/cleanup_orphaned_production_env_configs.py --dry-run
@@ -325,8 +356,8 @@ non-blank job IDs while env rows exist; override that guard only after an
 independent check with `--allow-empty-landing`.
 
 Use `update_table_rows.py` for a filtered operational patch against one of the
-four active tables. The profile and role resolve the exact table; custom and
-legacy table names are intentionally unsupported:
+four active tables. The profile and role resolve the exact table; custom table
+names are intentionally unsupported:
 
 ```bash
 python scripts/ops/update_table_rows.py \

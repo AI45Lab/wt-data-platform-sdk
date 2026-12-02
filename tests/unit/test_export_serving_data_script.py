@@ -14,7 +14,7 @@ SPEC.loader.exec_module(export_script)
 
 
 class _FakeClient:
-    def __init__(self, batches, *, error=None, table="wind_tunnel_serving"):
+    def __init__(self, batches, *, error=None, table="wt_serving"):
         self.config = SimpleNamespace(tables=SimpleNamespace(serving_table=table))
         self.batches = batches
         self.error = error
@@ -32,14 +32,25 @@ def _read_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def test_default_columns_are_explicit_and_exclude_search_text():
+def test_default_columns_are_explicit_and_exclude_internal_columns():
     columns = export_script.parse_columns(None)
 
     assert columns == list(export_script.DEFAULT_DELIVERY_COLUMNS)
-    assert set(columns) == set(export_script.SERVING_SCHEMA.names) - {"search_text"}
+    # search_text is frontend-only, sub_job_id is the internal write-shard id,
+    # and gateway_metrics is internal telemetry; none belong in the external
+    # delivery contract.
+    assert set(columns) == set(export_script.SERVING_SCHEMA.names) - {
+        "search_text",
+        "sub_job_id",
+        "gateway_metrics",
+    }
     assert "id" in columns
     assert "serving_updated_at" in columns
+    assert "job_name" in columns
+    assert "tokens_info" in columns
     assert "search_text" not in columns
+    assert "sub_job_id" not in columns
+    assert "gateway_metrics" not in columns
 
 
 def test_explicit_columns_may_include_search_text_and_are_validated():
@@ -60,16 +71,18 @@ def test_build_config_defaults_to_production_and_ignores_table_name_environment_
     config = export_script.build_config()
 
     assert config.tables.profile == "production"
-    assert config.tables.landing_table == "wind_tunnel_landing"
-    assert config.tables.serving_table == "wind_tunnel_serving"
+    assert config.tables.landing_table == "wt_landing"
+    assert config.tables.serving_table == "wt_serving"
+    assert config.serving_only is True
 
 
 def test_build_config_allows_explicit_serving_test():
     config = export_script.build_config("serving_test")
 
     assert config.tables.profile == "test"
-    assert config.tables.landing_table == "v2_landing_test"
+    assert config.tables.landing_table == "landing_test"
     assert config.tables.serving_table == "serving_test"
+    assert config.serving_only is True
 
 
 def test_export_writes_jsonl_shards_manifest_and_success_marker(tmp_path):
@@ -117,7 +130,7 @@ def test_export_writes_jsonl_shards_manifest_and_success_marker(tmp_path):
     ]
 
     manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["table"] == "wind_tunnel_serving"
+    assert manifest["table"] == "wt_serving"
     assert manifest["filter"] == "dataset_type = 'RL'"
     assert manifest["columns"] == ["id", "meta_json"]
     assert manifest["format"] == "jsonl"

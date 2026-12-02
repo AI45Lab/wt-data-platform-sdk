@@ -67,14 +67,45 @@ class WTGatewayClient:
         self._dldb_model = self.config.resolved_dldb_model()
         self._dldb_metrics_log_path = self.config.resolved_dldb_metrics_log_path()
 
-        # Pass db_name as first positional argument, then other config as kwargs
-        dldb_config = self.config.to_dldb_config()
-        self.session = dldb.connect(
-            self.config.tables.db_uri,
-            **dldb_config
+        # Storage split (2026.10): landing (GPFS hot layer) and serving
+        # (S3 delivery layer) live in separate databases, so the client keeps
+        # one dldb session per role and routes every call by table name via
+        # session_for(). When both roles resolve to the same database
+        # (disposable/test setups) only one connection is made and shared.
+        # Serving-only clients skip the landing connection entirely.
+        tables_cfg = self.config.tables
+        if self.config.serving_only:
+            self._landing_session = None
+            self._serving_session = dldb.connect(
+                tables_cfg.serving_db_uri,
+                **self.config.to_dldb_config(tables_cfg.serving_db_uri),
+            )
+        else:
+            self._landing_session = dldb.connect(
+                tables_cfg.landing_db_uri,
+                **self.config.to_dldb_config(tables_cfg.landing_db_uri),
+            )
+            if tables_cfg.serving_db_uri == tables_cfg.landing_db_uri:
+                self._serving_session = self._landing_session
+            else:
+                self._serving_session = dldb.connect(
+                    tables_cfg.serving_db_uri,
+                    **self.config.to_dldb_config(tables_cfg.serving_db_uri),
+                )
+        self._last_session = (
+            self._serving_session if self.config.serving_only else self._landing_session
         )
         self.landing_uri = self.config.tables.landing_uri()
         self.serving_uri = self.config.tables.serving_uri()
+
+        # Job splitting: cache of job_id -> resolved sub_job_ids. Shard lists
+        # are written once at task creation and never change, so a successful
+        # resolution is valid for the client's lifetime (no TTL needed). The
+        # env-config manager is created lazily on first shard resolution so
+        # clients that never query by job_id pay no extra connection.
+        self._sub_job_ids_cache: Dict[str, List[str]] = {}
+        self._env_manager: Optional[Any] = None
+
         logger.info(f"WTGatewayClient initialized")
         logger.info(f"Landing table URI: {self.landing_uri}")
         logger.info(f"Serving table URI: {self.serving_uri}")
@@ -83,7 +114,7 @@ class WTGatewayClient:
         return extract_dldb_timing_from_df(df)
 
     def _extract_dldb_last_call(self) -> Optional[Dict[str, Any]]:
-        return extract_dldb_last_call(self.session)
+        return extract_dldb_last_call(self._last_session)
 
     def _log_dldb_timing(
         self,
@@ -142,7 +173,7 @@ class WTGatewayClient:
         extra: Optional[Dict[str, Any]] = None,
     ) -> pd.DataFrame:
         try:
-            df = self.session.filter(
+            df = self._session_for_table(table_name).filter(
                 table_name,
                 query=query,
                 limit=limit,
@@ -182,7 +213,7 @@ class WTGatewayClient:
         return df
 
     def _count_rows(self, table_name: str, partition: Optional[str] = None) -> int:
-        count = self.session.count_rows(table_name, partition)
+        count = self._session_for_table(table_name).count_rows(table_name, partition)
         self._log_dldb_timing(
             "count_rows",
             self._extract_dldb_last_call(),
@@ -196,7 +227,7 @@ class WTGatewayClient:
     def _get_partition_key_for_table(self, table_name: str, fallback: str) -> str:
         """Return the partition key recorded in dldb metadata, if available."""
         try:
-            schema_table = getattr(self.session, "schema_table", None)
+            schema_table = getattr(self._session_for_table(table_name), "schema_table", None)
             record = schema_table.get(table_name) if schema_table is not None else None
             if record is not None and record.partition_column:
                 return record.partition_column
@@ -212,7 +243,7 @@ class WTGatewayClient:
             "partitions": LANDING_PARTITIONS if fallback_key == self.LANDING_PARTITION_KEY else None,
         }
         try:
-            schema_table = getattr(self.session, "schema_table", None)
+            schema_table = getattr(self._session_for_table(table_name), "schema_table", None)
             record = schema_table.get(table_name) if schema_table is not None else None
             if record is None:
                 return metadata
@@ -233,13 +264,18 @@ class WTGatewayClient:
         dldb session should invalidate that table before the next SDK call so
         dldb 1.1.7 resolves it again from the exact information-schema record.
         """
-        tables = getattr(self.session, "tables", None)
+        if table_name is None:
+            for session in (self._landing_session, self._serving_session):
+                if session is None:
+                    continue
+                tables = getattr(session, "tables", None)
+                if tables is not None:
+                    tables.clear()
+            return
+        tables = getattr(self._session_for_table(table_name), "tables", None)
         if tables is None:
             return
-        if table_name is None:
-            tables.clear()
-        else:
-            tables.pop(table_name, None)
+        tables.pop(table_name, None)
 
     def _extract_partition_values_from_query(self, query: str, partition_key: str) -> Optional[List[str]]:
         """Extract simple equality/IN filters for the partition key from SQL text."""
@@ -324,7 +360,7 @@ class WTGatewayClient:
 
     def _list_existing_partitions_for_table(self, table_name: str) -> List[Union[str, int]]:
         """List existing dldb logical partitions/buckets for a table."""
-        table = self.session._get_table(table_name)
+        table = self._session_for_table(table_name)._get_table(table_name)
         if table is None or not hasattr(table, "list_partitions"):
             return []
         return sorted(table.list_partitions())
@@ -370,11 +406,140 @@ class WTGatewayClient:
         return partition_filter
 
     def _resolve_landing_query_partitions(self, table_name: str, query: str) -> Optional[list]:
-        """Resolve job_id partitions for landing-like tables when the query contains job_id."""
+        """Resolve HASH partitions for landing/serving tables from the query.
+
+        The two SDK tables partition on different columns since job splitting
+        (landing: sub_job_id, serving: job_id); pruning uses the table's
+        actual metadata partition column either way.
+        """
         metadata = self._get_partition_metadata_for_table(table_name, self.LANDING_PARTITION_KEY)
-        if metadata.get("partition_column") != self.LANDING_PARTITION_KEY:
+        partition_column = metadata.get("partition_column")
+        if partition_column not in (self.LANDING_PARTITION_KEY, self.SERVING_PARTITION_KEY):
             return None
-        return self._resolve_partitions_for_query(table_name, query, self.LANDING_PARTITION_KEY)
+        return self._resolve_partitions_for_query(table_name, query, partition_column)
+
+    # ==================== Job splitting: sub_job_id resolution ====================
+
+    def _get_env_manager(self) -> Any:
+        """Lazily create the env-config manager used for shard resolution."""
+        if self._env_manager is None:
+            from wt_sdk.env_config_client import EnvConfigManager
+
+            self._env_manager = EnvConfigManager(
+                profile=self.config.tables.profile,
+            )
+        return self._env_manager
+
+    def _resolve_sub_job_ids(self, job_id: str) -> List[str]:
+        """Resolve the write shards of a job via the env config table.
+
+        Non-split jobs (no env row carrying sub_job_ids, or no env row at
+        all) resolve to ``[job_id]``. Env read failures propagate to the
+        caller — a fallback value is never cached.
+        """
+        cached = self._sub_job_ids_cache.get(job_id)
+        if cached is not None:
+            return list(cached)
+
+        manager = self._get_env_manager()
+        sub_job_ids = manager.get_sub_job_ids(job_id)
+        resolved = list(sub_job_ids) if sub_job_ids else [job_id]
+        for shard in resolved:
+            if not str(shard or "").strip():
+                raise ValueError(
+                    f"env config for job '{job_id}' contains an empty sub_job_id"
+                )
+        self._sub_job_ids_cache[job_id] = resolved
+        return list(resolved)
+
+    def resolve_sub_jobs(self, job_id: str) -> List[str]:
+        """Return the write shards (sub_job_ids) of a job.
+
+        Non-split jobs resolve to ``[job_id]``. Split jobs return the shard
+        ids recorded in the env config table at task creation. Results are
+        cached per client instance; shard lists are immutable after creation.
+        """
+        if not job_id or not job_id.strip():
+            raise ValueError("job_id must be a non-empty string")
+        return self._resolve_sub_job_ids(job_id)
+
+    def _rewrite_landing_filter_for_sub_jobs(
+        self,
+        filter_query: str,
+        table_name: Optional[str] = None,
+    ) -> str:
+        """Expand job_id predicates into sub_job_id predicates for landing.
+
+        The landing table is HASH-partitioned on sub_job_id, so a job_id-only
+        filter cannot prune partitions. When the filter carries job_id values
+        and no sub_job_id condition, append ``sub_job_id IN (<shards>)``
+        resolved from the env config table so partition pruning stays
+        effective. Filters that already constrain sub_job_id, tables whose
+        partition column is not sub_job_id, and filters without job_id
+        predicates pass through unchanged.
+        """
+        if not filter_query or not filter_query.strip():
+            return filter_query
+        resolved_table = table_name or self.config.tables.landing_table
+        metadata = self._get_partition_metadata_for_table(
+            resolved_table, self.LANDING_PARTITION_KEY
+        )
+        if metadata.get("partition_column") != self.LANDING_PARTITION_KEY:
+            return filter_query
+        if self._extract_partition_values_from_query(filter_query, self.LANDING_PARTITION_KEY):
+            return filter_query
+        job_ids = self._extract_partition_values_from_query(filter_query, "job_id")
+        if not job_ids:
+            return filter_query
+
+        shards: List[str] = []
+        for job_id in job_ids:
+            for shard in self._resolve_sub_job_ids(job_id):
+                if shard not in shards:
+                    shards.append(shard)
+        if not shards:
+            return filter_query
+        shard_literals = ", ".join(
+            f"'{self._escape_sql_string(shard)}'" for shard in shards
+        )
+        return f"({filter_query}) AND {self.LANDING_PARTITION_KEY} IN ({shard_literals})"
+
+    def session_for(self, table_name: str):
+        """Return the dldb session owning ``table_name`` (landing vs serving DB).
+
+        Since the 2026.10 storage split the two table roles live in different
+        databases (GPFS vs S3). Routing is by configured table name first,
+        then by the canonical landing/serving table names of both profiles —
+        the test and production tables of one role share that role's database.
+        Unknown names raise instead of guessing a database.
+        """
+        return self._session_for_table(table_name)
+
+    def _session_for_table(self, table_name: str):
+        tables_cfg = self.config.tables
+        if (
+            table_name == tables_cfg.landing_table
+            or table_name in (DEFAULT_LANDING_TABLE, TEST_LANDING_TABLE)
+        ):
+            if self.config.serving_only:
+                raise RuntimeError(
+                    f"Cannot access landing table {table_name!r}: "
+                    "this client was configured with serving_only=True"
+                )
+            session = self._landing_session
+        elif (
+            table_name == tables_cfg.serving_table
+            or table_name in (DEFAULT_SERVING_TABLE, TEST_SERVING_TABLE)
+        ):
+            session = self._serving_session
+        else:
+            raise ValueError(
+                f"Table {table_name!r} belongs to neither the landing nor the "
+                f"serving database of this client "
+                f"(landing={tables_cfg.landing_table!r}, serving={tables_cfg.serving_table!r})"
+            )
+        self._last_session = session
+        return session
 
     def _get_table_info(self, table: str) -> Dict[str, Any]:
         """Return metadata and record converters for landing or serving."""
@@ -443,7 +608,7 @@ class WTGatewayClient:
 
         # Convert Arrow table to DataFrame (preserves Arrow schema) and pass to DLDB
         df = arrow_table.to_pandas(types_mapper=pd.ArrowDtype)
-        self.session.add(info["table_name"], df)
+        self._session_for_table(info["table_name"]).add(info["table_name"], df)
         self._log_dldb_timing(
             "add",
             self._extract_dldb_last_call(),
@@ -559,6 +724,28 @@ class WTGatewayClient:
                 f"missing for IDs: {', '.join(missing_job_ids)}"
             )
 
+        # Job splitting: every row must carry a shard id, and it must route
+        # back to its own job — either the self-referencing job_id (non-split
+        # tasks, backfilled by the record model) or "{job_id}#{suffix}".
+        # This guards the invariant that job_id is always the full task id
+        # and never a shard id.
+        invalid_sub_job_ids = []
+        for record in source_records:
+            sub_job_id = str(getattr(record, "sub_job_id", None) or "").strip()
+            if not sub_job_id:
+                invalid_sub_job_ids.append(f"{record.id}: sub_job_id missing")
+            elif sub_job_id != record.job_id and not sub_job_id.startswith(f"{record.job_id}#"):
+                invalid_sub_job_ids.append(
+                    f"{record.id}: sub_job_id {sub_job_id!r} must equal job_id "
+                    f"{record.job_id!r} or start with {record.job_id + '#'!r}"
+                )
+        if invalid_sub_job_ids:
+            raise ValueError(
+                f"{operation} requires sub_job_id == job_id or "
+                f"'{{job_id}}#{{suffix}}' for every record; "
+                f"invalid: {'; '.join(invalid_sub_job_ids)}"
+            )
+
         missing_keys = []
         for record in source_records:
             for column in match_columns:
@@ -589,64 +776,77 @@ class WTGatewayClient:
 
         return list(source_records)
 
-    # Columns never written by a partial landing upsert: these are immutable or
-    # SDK-owned fields.  ``dt`` is derived from ``created_at`` by the model and
-    # may appear in ``model_fields_set`` even when the caller omitted it.
+    # Columns never written by a partial upsert unless used as a custom match
+    # key. ``dt`` is derived from ``created_at`` by the model and may appear in
+    # ``model_fields_set`` even when the caller omitted it.
+    # NOTE: sub_job_id must NOT be excluded for landing — the partial frame
+    # needs the landing partition column (present via model backfill) for HASH
+    # routing. Serving excludes it and always retains job_id for its routing.
     PARTIAL_LANDING_UPDATE_EXCLUDED_COLUMNS = (
         "created_at",
         "dt",
         "serving_updated_at",
     )
+    PARTIAL_SERVING_UPDATE_EXCLUDED_COLUMNS = (
+        "created_at",
+        "dt",
+        "source_updated_at",
+        "sub_job_id",
+    )
 
     @staticmethod
-    def _partial_landing_update_columns(
+    def _partial_update_columns(
         records: List[Any],
         match_columns: Sequence[str],
         schema: Any,
+        table: str,
     ) -> List[str]:
-        """Resolve the update-column set for a partial landing upsert.
+        """Resolve the submitted columns for a partial landing/serving upsert.
 
-        Used with dldb's ``insert_missing=False`` mode, where exactly the
-        columns present in the submitted frame are updated on matched rows.
-        Only columns the caller explicitly provided (``model_fields_set``)
-        may be updated, so wide payload columns are neither read nor written
-        when not supplied.  ``source_updated_at`` is always included (the
-        model initializes it to construction time) so incremental ETL
-        discovery still sees material changes made through partial upserts.
+        Only caller-provided fields may be patched, plus match keys and the
+        table's SDK-managed timestamp. Custom match keys are retained even when
+        they are otherwise protected from partial updates.
         """
         first = set(records[0].model_fields_set)
         for record in records[1:]:
             if set(record.model_fields_set) != first:
                 raise ValueError(
-                    "partial landing upsert (insert_missing=False) requires "
+                    f"partial {table} upsert (insert_missing=False) requires "
                     "every record in the batch to provide the same set of "
                     "fields; split the batch by field set"
                 )
+        excluded_columns = (
+            WTGatewayClient.PARTIAL_LANDING_UPDATE_EXCLUDED_COLUMNS
+            if table == "landing"
+            else WTGatewayClient.PARTIAL_SERVING_UPDATE_EXCLUDED_COLUMNS
+        )
         schema_columns = {field.name for field in schema}
-        columns = (
-            first
-            - set(WTGatewayClient.PARTIAL_LANDING_UPDATE_EXCLUDED_COLUMNS)
-        ) & schema_columns
+        columns = (first - set(excluded_columns)) & schema_columns
         columns.update(match_columns)
-        columns.add("source_updated_at")
+        if table == "landing":
+            # Keep incremental ETL discovery aware of landing changes.
+            columns.add("source_updated_at")
+        else:
+            columns.update(("job_id", "serving_updated_at"))
         return [field.name for field in schema if field.name in columns]
 
     def _group_partial_upsert_by_partition(
         self,
         dataframe: pd.DataFrame,
         table_name: str,
+        fallback_key: str,
     ) -> Optional[List[tuple]]:
         """Group a partial-upsert frame by HASH bucket for dldb partition routing.
 
         dldb >= 1.1.11 opens HASH buckets by physical table name (skipping the
         per-call bucket-root LIST) only when the caller passes ``partition=``;
-        one call covers exactly one bucket.  Rows are bucketed with the same
+        one call covers exactly one bucket. Rows are bucketed with the same
         ``stable_hash`` dldb uses, so routing matches dldb's own assertion in
-        ``_groups_for_write``.  Returns ``None`` to fall back to the plain
+        ``_groups_for_write``. Returns ``None`` to fall back to the plain
         unpartitioned call when HASH metadata is unavailable (older dldb,
         non-HASH tables, or a frame without the partition column).
         """
-        metadata = self._get_partition_metadata_for_table(table_name, self.LANDING_PARTITION_KEY)
+        metadata = self._get_partition_metadata_for_table(table_name, fallback_key)
         if str(metadata.get("partition_type") or "").upper() != "HASH":
             return None
         partitions_count = metadata.get("partitions")
@@ -683,21 +883,16 @@ class WTGatewayClient:
 
         ``insert_missing=True`` (the default) is the legacy full-row upsert:
         matched rows are replaced entirely and unmatched rows are inserted.
-        ``insert_missing=False`` (dldb >= 1.1.5, landing only) turns the call
-        into a partial update: matched rows are updated only in the columns
-        the records explicitly provided, unmatched rows are ignored, and no
-        new HASH buckets are created.
+        ``insert_missing=False`` (dldb >= 1.1.5) turns the call into a partial
+        update: matched rows are updated only in the columns the records
+        explicitly provided, unmatched rows are ignored, and no new HASH
+        buckets are created.
         """
         from wt_sdk.core.schemas import LANDING_SCHEMA, SERVING_SCHEMA
         from wt_sdk.utils import landing_batch_to_arrow, serving_batch_to_arrow
 
         if type(insert_missing) is not bool:
             raise TypeError("insert_missing must be a bool")
-        if not insert_missing and table != "landing":
-            raise ValueError(
-                "insert_missing=False (partial upsert) is only supported for "
-                "landing upserts; serving publication requires full rows"
-            )
 
         schema = LANDING_SCHEMA if table == "landing" else SERVING_SCHEMA
         default_match_columns = ["job_id", "id"]
@@ -715,46 +910,60 @@ class WTGatewayClient:
             logger.warning(f"Empty records list, skipping {table} upsert")
             return
 
+        # Select caller fields before normalization/stamping adds SDK-managed
+        # fields to model_fields_set on the internal copies.
+        partial_columns = (
+            self._partial_update_columns(source_records, columns, schema, table)
+            if not insert_missing
+            else None
+        )
+
         if table == "landing":
             normalized_records = self._without_serving_publish_time(source_records)
             batch = LandingRecordBatch(records=normalized_records)
-            if not insert_missing:
-                partial_columns = self._partial_landing_update_columns(
-                    normalized_records,
-                    columns,
-                    schema,
-                )
-                # Build the Arrow table from the reduced schema directly.  A
-                # full-schema conversion followed by ``select`` would still
-                # allocate arrays for every wide JSON/list column before
-                # handing the short frame to dldb.
-                partial_schema = pa.schema(
-                    [field for field in schema if field.name in partial_columns]
-                )
-                arrow_table = landing_batch_to_arrow(batch, partial_schema)
-            else:
-                arrow_table = landing_batch_to_arrow(batch, schema)
+            to_arrow = landing_batch_to_arrow
         else:
             normalized_records = self._with_serving_publish_time(source_records)
-            batch = ServingRecordBatch(records=normalized_records)
-            arrow_table = serving_batch_to_arrow(batch, schema)
+            # Records are already validated, or deliberately model_construct-ed
+            # by migration tools. Do not re-run model validators and regenerate
+            # explicitly preserved legacy dt/timestamps/blob_manifest values.
+            batch = ServingRecordBatch.model_construct(records=normalized_records)
+            to_arrow = serving_batch_to_arrow
+
+        if partial_columns is not None:
+            # Build the Arrow table from the reduced schema directly. A
+            # full-schema conversion followed by ``select`` would still
+            # allocate arrays for every wide JSON/list column before handing
+            # the short frame to dldb.
+            partial_schema = pa.schema(
+                [field for field in schema if field.name in partial_columns]
+            )
+            arrow_table = to_arrow(batch, partial_schema)
+        else:
+            arrow_table = to_arrow(batch, schema)
 
         dataframe = arrow_table.to_pandas(types_mapper=pd.ArrowDtype)
         info = self._get_table_info(table)
         # Only pass the flag when opting into partial mode so the default
         # path stays compatible with dldb versions that lack the parameter.
         upsert_kwargs = {} if insert_missing else {"insert_missing": False}
-        # Partial landing upserts route per HASH bucket with partition= so
-        # dldb >= 1.1.11 opens buckets by name instead of LISTing the bucket
-        # root on every call.  Falls back to one plain call when bucketing is
-        # unavailable.
+        # Partial upserts route per HASH bucket with partition= so dldb
+        # >= 1.1.11 opens buckets by name instead of LISTing the bucket root on
+        # every call. Falls back to one plain call when bucketing is unavailable
+        # (older dldb, non-HASH table, missing partition column).
         groups = (
-            self._group_partial_upsert_by_partition(dataframe, info["table_name"])
-            if not insert_missing and table == "landing"
+            self._group_partial_upsert_by_partition(
+                dataframe,
+                info["table_name"],
+                self.LANDING_PARTITION_KEY
+                if table == "landing"
+                else self.SERVING_PARTITION_KEY,
+            )
+            if not insert_missing
             else None
         )
         if groups is None:
-            self.session.upsert(
+            self._session_for_table(info["table_name"]).upsert(
                 info["table_name"],
                 columns=columns,
                 datas=dataframe,
@@ -762,7 +971,7 @@ class WTGatewayClient:
             )
         else:
             for partition, group_dataframe in groups:
-                self.session.upsert(
+                self._session_for_table(info["table_name"]).upsert(
                     info["table_name"],
                     columns=columns,
                     datas=group_dataframe,
@@ -796,9 +1005,15 @@ class WTGatewayClient:
         records: Union[List[ServingRecord], ServingRecordBatch],
         *,
         match_columns: Optional[Sequence[str]] = None,
+        insert_missing: bool = True,
     ) -> None:
-        """Upsert complete serving rows using caller-selected match columns."""
-        self._upsert_batch("serving", records, match_columns=match_columns)
+        """Upsert serving rows using caller-selected match columns."""
+        self._upsert_batch(
+            "serving",
+            records,
+            match_columns=match_columns,
+            insert_missing=insert_missing,
+        )
 
     def _query(
         self,
@@ -810,6 +1025,12 @@ class WTGatewayClient:
     ) -> Union[List[LandingRecord], List[ServingRecord]]:
         """Internal generic query path for landing and serving tables."""
         info = self._get_table_info(table)
+        if table == "landing":
+            # Job splitting: expand job_id predicates into sub_job_id
+            # predicates so HASH pruning stays effective on landing.
+            filter_query = self._rewrite_landing_filter_for_sub_jobs(
+                filter_query, info["table_name"]
+            )
         effective_query = filter_query
         partitions = None
         if partition is not None:
@@ -917,6 +1138,12 @@ class WTGatewayClient:
 
     def _delete(self, table: str, filter_query: str) -> int:
         info = self._get_table_info(table)
+        if table == "landing":
+            # Job splitting: expand job_id predicates into sub_job_id
+            # predicates so HASH pruning stays effective on landing.
+            filter_query = self._rewrite_landing_filter_for_sub_jobs(
+                filter_query, info["table_name"]
+            )
         fallback_key = self.LANDING_PARTITION_KEY if table == "landing" else self.SERVING_PARTITION_KEY
         partitions = self._resolve_partitions_for_query(
             info["table_name"],
@@ -949,9 +1176,9 @@ class WTGatewayClient:
                 partitions = [p for p in partitions if p in existing]
             if partitions:
                 for partition in partitions:
-                    self.session.delete(info["table_name"], filter_query, partition=partition)
+                    self._session_for_table(info["table_name"]).delete(info["table_name"], filter_query, partition=partition)
             else:
-                self.session.delete(info["table_name"], filter_query)
+                self._session_for_table(info["table_name"]).delete(info["table_name"], filter_query)
             self._log_dldb_timing(
                 "delete",
                 self._extract_dldb_last_call(),
@@ -1055,6 +1282,13 @@ class WTGatewayClient:
             )
             partitions = [resolved_partition]
         else:
+            # Job splitting: expand job_id predicates into sub_job_id
+            # predicates so HASH pruning stays effective on landing (the
+            # helper no-ops on tables whose partition column is not
+            # sub_job_id, such as serving and env-config tables).
+            effective_query = self._rewrite_landing_filter_for_sub_jobs(
+                effective_query, table_name
+            )
             partitions = self._resolve_partitions_for_query(
                 table_name,
                 effective_query,
@@ -1103,9 +1337,10 @@ class WTGatewayClient:
     ) -> Dict[str, Any]:
         """Update matching landing rows and return an execution acknowledgement.
 
-        SDK-managed timestamps, id, created_at, and job_id are immutable to
-        callers. Source time is refreshed by default. Include job_id for HASH
-        pruning.
+        SDK-managed timestamps, id, created_at, job_id, and sub_job_id are
+        immutable to callers. Source time is refreshed by default. A job_id
+        filter is expanded to the job's sub_job_ids for HASH pruning; the
+        optional ``partition`` argument is interpreted as a sub_job_id value.
         """
         if not filter_query or not filter_query.strip():
             raise ValueError("filter_query is required for update_landing")
@@ -1118,6 +1353,7 @@ class WTGatewayClient:
             "id",
             "created_at",
             "job_id",
+            "sub_job_id",
             "source_updated_at",
             "serving_updated_at",
         }
@@ -1131,6 +1367,11 @@ class WTGatewayClient:
             effective_updates["source_updated_at"] = sdk_time.now_ms()
 
         info = self._get_table_info("landing")
+        # Job splitting: rewrite job_id predicates into sub_job_id
+        # predicates before any partition resolution below.
+        filter_query = self._rewrite_landing_filter_for_sub_jobs(
+            filter_query, info["table_name"]
+        )
         effective_filter_query = self._add_hash_partition_filter_for_raw_value(
             info["table_name"],
             filter_query,
@@ -1152,7 +1393,7 @@ class WTGatewayClient:
             if resolved_partitions and len(resolved_partitions) == 1:
                 update_partition = resolved_partitions[0]
 
-        result = self.session.update(
+        result = self._session_for_table(info["table_name"]).update(
             info["table_name"],
             effective_filter_query,
             effective_updates,
@@ -1205,18 +1446,28 @@ class WTGatewayClient:
         record: ServingRecord,
         *,
         match_columns: Optional[Sequence[str]] = None,
+        insert_missing: bool = True,
     ) -> None:
-        """Insert or replace one complete serving row."""
-        self._upsert_serving_batch([record], match_columns=match_columns)
+        """Insert/replace one serving row, or patch it when insert_missing=False."""
+        self._upsert_serving_batch(
+            [record],
+            match_columns=match_columns,
+            insert_missing=insert_missing,
+        )
 
     def upsert_serving_batch(
         self,
         records: Union[List[ServingRecord], ServingRecordBatch],
         *,
         match_columns: Optional[Sequence[str]] = None,
+        insert_missing: bool = True,
     ) -> None:
-        """Insert or replace complete serving rows using match columns."""
-        self._upsert_serving_batch(records, match_columns=match_columns)
+        """Insert/replace serving rows, or patch them when insert_missing=False."""
+        self._upsert_serving_batch(
+            records,
+            match_columns=match_columns,
+            insert_missing=insert_missing,
+        )
 
     def count_serving(self, partition: Optional[str] = None) -> int:
         return self._count("serving", partition)
@@ -1275,6 +1526,12 @@ class WTGatewayClient:
         if end_time is not None:
             filters.append(f"created_at <= {end_time}")
         if where_sql:
+            # Job splitting: expand job_id predicates into sub_job_id
+            # predicates so HASH pruning stays effective on landing (the
+            # helper no-ops on non-sub_job_id partition columns).
+            where_sql = self._rewrite_landing_filter_for_sub_jobs(
+                where_sql, table_name
+            )
             filters.append(f"({where_sql})")
 
         # Legacy dt tables still use date-range pruning.
@@ -1347,6 +1604,11 @@ class WTGatewayClient:
 
         table_name = table or self.config.tables.serving_table
         effective_query = filter_query if filter_query and filter_query.strip() else "id IS NOT NULL"
+        # Job splitting: expand job_id predicates into sub_job_id predicates
+        # when exporting a sub_job_id-partitioned table (no-op on serving).
+        effective_query = self._rewrite_landing_filter_for_sub_jobs(
+            effective_query, table_name
+        )
         existing_partitions = self._list_existing_partitions_for_table(table_name)
         resolved_partitions = self._resolve_partitions_for_query(
             table_name,
@@ -1524,6 +1786,13 @@ class WTGatewayClient:
 
         final_filter = " AND ".join(filters)
 
+        # Job splitting: expand job_id predicates into sub_job_id predicates
+        # when pulling from a sub_job_id-partitioned table.
+        if partition_key == self.LANDING_PARTITION_KEY:
+            final_filter = self._rewrite_landing_filter_for_sub_jobs(
+                final_filter, table_name
+            )
+
         # Legacy dt tables still use date-range pruning.
         partition_cond = None
         partitions = None
@@ -1573,6 +1842,9 @@ class WTGatewayClient:
     ) -> Optional[dict]:
         """Return the latest matching row, optionally decoding JSON columns."""
         table_name = table or self.config.tables.landing_table
+        # Job splitting: expand job_id predicates into sub_job_id predicates
+        # so HASH pruning stays effective on landing.
+        where_sql = self._rewrite_landing_filter_for_sub_jobs(where_sql, table_name)
         partitions = self._resolve_landing_query_partitions(table_name, where_sql)
 
         logger.info(f"Getting max record from table '{table_name}': filter={where_sql}")
@@ -1609,12 +1881,15 @@ class WTGatewayClient:
         table: Optional[str] = None,
         deserialize_json: bool = False,
         checkout_latest: bool = True,
+        columns: Optional[List[str]] = None,
     ) -> Union[pd.DataFrame, Iterator[pd.DataFrame]]:
         """Filter/search rows and return a DataFrame or one-frame iterator.
 
         Vector search is unsupported. Keyword search always targets search_text.
         LIKE metacharacters in the query are treated literally. Searches use the
-        latest table snapshot by default for long-lived serving clients.
+        latest table snapshot by default for long-lived serving clients. Pass
+        ``columns`` to project only the fields needed by a list view; the default
+        continues to return the complete row.
         """
         table_name = table or self.config.tables.serving_table
         if isinstance(query, list):
@@ -1641,6 +1916,10 @@ class WTGatewayClient:
             filters.append(f"(search_text LIKE '%{escaped_query}%' ESCAPE '\\')")
 
         final_filter = " AND ".join(filters) if filters else "id IS NOT NULL"
+        # Job splitting: expand job_id predicates into sub_job_id predicates
+        # when the target is a sub_job_id-partitioned landing table (the
+        # helper no-ops on job_id-partitioned serving tables).
+        final_filter = self._rewrite_landing_filter_for_sub_jobs(final_filter, table_name)
         partitions = self._resolve_landing_query_partitions(table_name, final_filter)
 
         logger.info(f"Searching table '{table_name}': query={query}, limit={limit}, stream={stream}, dataset_type={dataset_type}")
@@ -1649,7 +1928,7 @@ class WTGatewayClient:
             table_name,
             query=final_filter,
             limit=limit,
-            columns=None,
+            columns=columns,
             partitions=partitions,
             partition_cond=None,
             checkout_latest=checkout_latest,
@@ -1670,6 +1949,7 @@ class WTGatewayClient:
         table: Optional[str] = None,
         exclude_none: bool = True,
         deserialize_json: bool = False,
+        checkout_latest: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Return one row by ID, optionally decoding JSON columns."""
         table_name = table or self.config.tables.serving_table
@@ -1680,6 +1960,7 @@ class WTGatewayClient:
             table_name,
             query=filter_query,
             limit=1,
+            checkout_latest=checkout_latest,
         )
 
         if len(results) > 0:
@@ -1745,13 +2026,15 @@ class WTGatewayClient:
         columns: Optional[List[str]] = None,
         create_missing: bool = True,
         optimize: bool = True,
+        cleanup_only: bool = False,
         cleanup_older_than=None,
         delete_unverified: bool = False,
         retrain: bool = False,
     ) -> Dict[str, Any]:
-        """Maintain indexes for one of the four supported trajectory tables.
+        """Maintain indexes or only clean old versions for a supported table.
 
         Intended for explicit background or operations use, not the write path.
+        Cleanup-only mode requires dldb>=1.1.11 and skips all index/optimize work.
         """
         landing_tables = {DEFAULT_LANDING_TABLE, TEST_LANDING_TABLE}
         serving_tables = {DEFAULT_SERVING_TABLE, TEST_SERVING_TABLE}
@@ -1806,6 +2089,8 @@ class WTGatewayClient:
             "expected_indexes": [f"{column}_idx" for column, _ in index_specs],
             "indexes_created": [],
             "optimized_partitions": [],
+            "cleanup_only": cleanup_only,
+            "cleaned_up_partitions": [],
             "errors": [],
         }
 
@@ -1815,13 +2100,48 @@ class WTGatewayClient:
 
         for position, partition in enumerate(target_partitions, start=1):
             logger.info(
-                f"Maintaining {table_role} partition {partition} "
-                f"({position}/{len(target_partitions)})"
+                f"{'Cleaning up' if cleanup_only else 'Maintaining'} {table_role} "
+                f"partition {partition} ({position}/{len(target_partitions)})"
             )
+            if cleanup_only:
+                try:
+                    session = self._session_for_table(table_name)
+                    if not callable(getattr(session, "cleanup_old_versions", None)):
+                        raise RuntimeError(
+                            "Installed dldb does not expose session.cleanup_old_versions(...)"
+                        )
+                    session.cleanup_old_versions(
+                        table_name,
+                        partition=partition,
+                        cleanup_older_than=cleanup_older_than,
+                        delete_unverified=delete_unverified,
+                    )
+                    summary["cleaned_up_partitions"].append(partition)
+                    self._log_dldb_timing(
+                        "cleanup_old_versions",
+                        self._extract_dldb_last_call(),
+                        table_name=table_name,
+                        extra={
+                            "partition": partition,
+                            "api": "maintain_table_indexes",
+                            "table_role": table_role,
+                            "cleanup_only": True,
+                        },
+                    )
+                except Exception as exc:
+                    error = {
+                        "partition": partition,
+                        "action": "cleanup_old_versions",
+                        "error": str(exc),
+                    }
+                    summary["errors"].append(error)
+                    logger.warning(f"Failed to clean up old versions during maintenance: {error}")
+                continue
+
             try:
                 existing_indexes = {
                     index["name"] if isinstance(index, dict) else index.name
-                    for index in self.session.list_indices(table_name, partition=partition)
+                    for index in self._session_for_table(table_name).list_indices(table_name, partition=partition)
                 }
             except Exception as exc:
                 existing_indexes = set()
@@ -1835,7 +2155,7 @@ class WTGatewayClient:
                     if index_name in existing_indexes:
                         continue
                     try:
-                        self.session.create_scalar_index(
+                        self._session_for_table(table_name).create_scalar_index(
                             table_name,
                             column,
                             partition=partition,
@@ -1872,10 +2192,10 @@ class WTGatewayClient:
                         logger.warning(f"Failed to create index during maintenance: {error}")
 
             if optimize:
-                if not hasattr(self.session, "optimize"):
+                if not hasattr(self._session_for_table(table_name), "optimize"):
                     raise RuntimeError("Installed dldb does not expose session.optimize(...)")
                 try:
-                    self.session.optimize(
+                    self._session_for_table(table_name).optimize(
                         table_name,
                         partition=partition,
                         cleanup_older_than=cleanup_older_than,
@@ -1907,6 +2227,7 @@ class WTGatewayClient:
             f"partitions={len(target_partitions)}, "
             f"indexes_created={len(summary['indexes_created'])}, "
             f"optimized={len(summary['optimized_partitions'])}, "
+            f"cleaned_up={len(summary['cleaned_up_partitions'])}, "
             f"errors={len(summary['errors'])}"
         )
         return summary
@@ -1918,7 +2239,7 @@ class WTGatewayClient:
         index_type: str = "BTREE"
     ) -> None:
         info = self._get_table_info(table)
-        self.session.create_scalar_index(info["table_name"], column, index_type=index_type)
+        self._session_for_table(info["table_name"]).create_scalar_index(info["table_name"], column, index_type=index_type)
         self._log_dldb_timing(
             "create_scalar_index",
             self._extract_dldb_last_call(),
@@ -1930,9 +2251,25 @@ class WTGatewayClient:
     # ==================== Lifecycle Management ====================
 
     def close(self) -> Optional[Dict[str, Any]]:
-        summary = self.session.shutdown()
-        if isinstance(summary, dict):
-            self._log_dldb_metrics_summary(summary)
+        if self._env_manager is not None:
+            try:
+                self._env_manager.close()
+            except Exception:
+                logger.debug("Error closing env config manager", exc_info=True)
+            self._env_manager = None
+        summary: Optional[Dict[str, Any]] = None
+        # One dldb session per table role; the same object when both roles
+        # share a database, in which case shutdown runs only once.
+        sessions = []
+        if self._landing_session is not None:
+            sessions.append(self._landing_session)
+        if self._serving_session is not self._landing_session:
+            sessions.append(self._serving_session)
+        for session in sessions:
+            result = session.shutdown()
+            if isinstance(result, dict):
+                summary = result
+                self._log_dldb_metrics_summary(result)
         logger.info("WTGatewayClient closed")
         return summary
 

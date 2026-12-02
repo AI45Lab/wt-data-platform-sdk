@@ -11,6 +11,12 @@ is test; production must be selected explicitly.
 The active landing table remains available throughout the operation. This is
 an online, job-at-a-time workflow; it is separate from the full-table quiesced
 archive/rebuild scripts.
+
+Landing is HASH-partitioned on ``sub_job_id``, so one job's rows may live in
+several buckets (job splitting). Eligibility reads, archive copies, and source
+deletions therefore span all materialized buckets; dldb routes archive writes
+back to the per-row shard buckets automatically. The serving table stays
+HASH(job_id), so serving verification uses that single bucket.
 """
 
 from __future__ import annotations
@@ -30,17 +36,23 @@ import pyarrow as pa
 from dldb.utils import stable_hash
 
 from wt_sdk.config import (
+    DEFAULT_SERVING_DB_URI,
     DEFAULT_LANDING_TABLE,
     DEFAULT_SERVING_TABLE,
     TEST_LANDING_TABLE,
     TEST_SERVING_TABLE,
-    default_config,
+    db_uri_for_table,
+    storage_options_for,
 )
 from wt_sdk.core.schemas import (
     LANDING_PARTITION_COLUMN,
     LANDING_PARTITION_TYPE,
     LANDING_PARTITIONS,
     LANDING_SCHEMA,
+    SERVING_PARTITIONS,
+    SERVING_PARTITION_COLUMN,
+    SERVING_PARTITION_TYPE,
+    SERVING_SCHEMA,
 )
 
 
@@ -61,7 +73,10 @@ SERVING_VERIFICATION_COLUMNS = ["id", "source_updated_at"]
 @dataclass(frozen=True)
 class ColdJob:
     job_id: str
-    bucket: int
+    # Landing buckets holding this job's rows (HASH(sub_job_id) shards); a
+    # non-split job maps to exactly one. Informational for reporting only:
+    # every read/delete below spans all materialized buckets.
+    buckets: tuple[int, ...]
     row_count: int
     max_source_updated_at: int
     source_updated_at_by_id: Mapping[str, int]
@@ -126,6 +141,15 @@ def default_archive_table(
     return f"archived_{current.strftime('%Y%m%d')}_{source_table}"
 
 
+def _connect(db_uri: str):
+    """Open a dldb session with storage options only for remote (S3) URIs."""
+    connect_kwargs = {}
+    storage_options = storage_options_for(db_uri)
+    if storage_options is not None:
+        connect_kwargs["storage_options"] = storage_options
+    return dldb.connect(db_uri, **connect_kwargs)
+
+
 def quote_sql_string(value: str) -> str:
     return f"'{value.replace(chr(39), chr(39) * 2)}'"
 
@@ -169,6 +193,27 @@ def verify_landing_layout(session, table_name: str) -> None:
         raise ValueError(f"Table {table_name!r} schema differs from LANDING_SCHEMA")
 
 
+def expected_serving_metadata() -> Dict[str, Any]:
+    return {
+        "partition_column": SERVING_PARTITION_COLUMN,
+        "partition_type": SERVING_PARTITION_TYPE,
+        "partitions": SERVING_PARTITIONS,
+    }
+
+
+def verify_serving_layout(session, table_name: str) -> None:
+    if not session.table_exists(table_name):
+        raise ValueError(f"Required table {table_name!r} does not exist")
+    record = session.schema_table.get(table_name)
+    if partition_metadata(record) != expected_serving_metadata():
+        raise ValueError(
+            f"Table {table_name!r} has unexpected partition metadata: "
+            f"{partition_metadata(record)}"
+        )
+    if session.get_schema(table_name) != SERVING_SCHEMA:
+        raise ValueError(f"Table {table_name!r} schema differs from SERVING_SCHEMA")
+
+
 def list_partitions(session, table_name: str) -> List[int]:
     table = session._get_table(table_name)
     return sorted(int(value) for value in table.list_partitions())
@@ -191,6 +236,28 @@ def query_partition(
         limit=None,
         columns=list(columns),
         partitions=[partition],
+        checkout_latest=True,
+    )
+    if frame is None:
+        return pd.DataFrame(columns=list(columns))
+    return frame
+
+
+def query_all_partitions(
+    session,
+    *,
+    table_name: str,
+    query: str,
+    columns: Sequence[str],
+) -> pd.DataFrame:
+    """Query every materialized bucket; exact for split (multi-bucket) jobs."""
+
+    frame = session.filter(
+        table_name,
+        query=query,
+        limit=None,
+        columns=list(columns),
+        partitions=None,
         checkout_latest=True,
     )
     if frame is None:
@@ -221,7 +288,7 @@ def evaluate_cold_job(
     frame: pd.DataFrame,
     *,
     job_id: str,
-    bucket: int,
+    buckets: Sequence[int],
     cutoff_exclusive_ms: int,
 ) -> tuple[ColdJob | None, str | None]:
     """Classify one complete latest-snapshot job frame."""
@@ -275,7 +342,7 @@ def evaluate_cold_job(
     return (
         ColdJob(
             job_id=job_id,
-            bucket=bucket,
+            buckets=tuple(sorted(set(buckets))),
             row_count=len(source_updated_at_by_id),
             max_source_updated_at=max_updated_at,
             source_updated_at_by_id=source_updated_at_by_id,
@@ -286,7 +353,7 @@ def evaluate_cold_job(
 
 
 def verify_serving_publication(
-    session,
+    serving_session,
     *,
     job: ColdJob,
     serving_table: str,
@@ -294,10 +361,13 @@ def verify_serving_publication(
 ) -> tuple[bool, str | None]:
     if not job.trainable_ids:
         return True, None
+    # Serving remains HASH(job_id): one exact bucket per job, regardless of
+    # how many landing shard buckets the job spans.
+    serving_bucket = stable_hash(job.job_id) % SERVING_PARTITIONS
     frame = query_partition(
-        session,
+        serving_session,
         table_name=serving_table,
-        partition=job.bucket,
+        partition=serving_bucket,
         query=exact_job_filter(job.job_id),
         columns=SERVING_VERIFICATION_COLUMNS,
         existing_partitions=serving_partitions,
@@ -330,6 +400,7 @@ def verify_serving_publication(
 
 def discover_cold_jobs(
     session,
+    serving_session,
     *,
     source_table: str,
     serving_table: str,
@@ -338,15 +409,36 @@ def discover_cold_jobs(
     only_job_ids: Sequence[str] | None = None,
 ) -> tuple[List[ColdJob], Dict[str, int]]:
     source_partitions = list_partitions(session, source_table)
-    serving_partitions = set(list_partitions(session, serving_table))
+    serving_partitions = set(list_partitions(serving_session, serving_table))
+
+    # Landing is HASH(sub_job_id): a job's rows may span several buckets, so
+    # candidate discovery doubles as bucket attribution (used only for
+    # reporting/maintenance hints). The cutoff filter keeps attribution
+    # complete for eligible jobs, because an eligible job has no rows at or
+    # after the cutoff.
+    attribution: Dict[str, set[int]] = {}
     if only_job_ids:
         candidate_job_ids = {str(value) for value in only_job_ids if str(value)}
+        if candidate_job_ids:
+            scope = "job_id IN (" + ", ".join(
+                quote_sql_string(job_id) for job_id in sorted(candidate_job_ids)
+            ) + ")"
+            for bucket in source_partitions:
+                frame = query_partition(
+                    session,
+                    table_name=source_table,
+                    partition=bucket,
+                    query=scope,
+                    columns=DISCOVERY_COLUMNS,
+                )
+                for value in frame.get("job_id", pd.Series(dtype="object")).tolist():
+                    if value is not None and not pd.isna(value) and str(value):
+                        attribution.setdefault(str(value), set()).add(bucket)
     else:
         candidate_job_ids = set()
         cutoff_query = (
             f"source_updated_at < {cutoff_exclusive_ms} AND job_id IS NOT NULL"
         )
-
         for bucket in source_partitions:
             frame = query_partition(
                 session,
@@ -358,22 +450,21 @@ def discover_cold_jobs(
             for value in frame.get("job_id", pd.Series(dtype="object")).tolist():
                 if value is not None and not pd.isna(value) and str(value):
                     candidate_job_ids.add(str(value))
+                    attribution.setdefault(str(value), set()).add(bucket)
 
     reasons: Dict[str, int] = {}
     eligible: List[ColdJob] = []
     for job_id in sorted(candidate_job_ids):
-        bucket = stable_hash(job_id) % LANDING_PARTITIONS
-        frame = query_partition(
+        frame = query_all_partitions(
             session,
             table_name=source_table,
-            partition=bucket,
             query=exact_job_filter(job_id),
             columns=ELIGIBILITY_COLUMNS,
         )
         job, reason = evaluate_cold_job(
             frame,
             job_id=job_id,
-            bucket=bucket,
+            buckets=attribution.get(job_id, ()),
             cutoff_exclusive_ms=cutoff_exclusive_ms,
         )
         if job is None:
@@ -382,7 +473,7 @@ def discover_cold_jobs(
             )
             continue
         published, reason = verify_serving_publication(
-            session,
+            serving_session,
             job=job,
             serving_table=serving_table,
             serving_partitions=serving_partitions,
@@ -462,15 +553,12 @@ def query_job_id_timestamps(
     *,
     table_name: str,
     job: ColdJob,
-    existing_partitions: set[int] | None = None,
 ) -> Dict[str, int]:
-    frame = query_partition(
+    frame = query_all_partitions(
         session,
         table_name=table_name,
-        partition=job.bucket,
         query=exact_job_filter(job.job_id),
         columns=["id", "source_updated_at"],
-        existing_partitions=existing_partitions,
     )
     return _id_timestamp_map(frame, label=table_name)
 
@@ -483,12 +571,10 @@ def copy_job_to_archive(
     archive_table: str,
     batch_size: int,
 ) -> int:
-    archive_partitions = set(list_partitions(session, archive_table))
     archived = query_job_id_timestamps(
         session,
         table_name=archive_table,
         job=job,
-        existing_partitions=archive_partitions,
     )
     unexpected = sorted(set(archived) - set(job.source_updated_at_by_id))
     if unexpected:
@@ -509,10 +595,9 @@ def copy_job_to_archive(
     copied = 0
     for record_ids in batched(missing_ids, batch_size):
         query = f"({exact_job_filter(job.job_id)}) AND {ids_filter(record_ids)}"
-        frame = query_partition(
+        frame = query_all_partitions(
             session,
             table_name=source_table,
-            partition=job.bucket,
             query=query,
             columns=LANDING_SCHEMA.names,
         )
@@ -531,10 +616,12 @@ def copy_job_to_archive(
             raise RuntimeError(
                 f"Source changed while copying {job.job_id!r}: {changed[:5]}"
             )
+        # partition=None lets dldb hash-route each row back to its own
+        # sub_job_id shard bucket in the archive table.
         session.add(
             archive_table,
             to_dldb_write_frame(frame),
-            partition=job.bucket,
+            partition=None,
         )
         copied += len(frame)
         print(
@@ -560,17 +647,16 @@ def revalidate_job(
     *,
     source_table: str,
 ) -> None:
-    frame = query_partition(
+    frame = query_all_partitions(
         session,
         table_name=source_table,
-        partition=job.bucket,
         query=exact_job_filter(job.job_id),
         columns=ELIGIBILITY_COLUMNS,
     )
     latest, reason = evaluate_cold_job(
         frame,
         job_id=job.job_id,
-        bucket=job.bucket,
+        buckets=job.buckets,
         cutoff_exclusive_ms=cutoff_exclusive_ms,
     )
     if latest is None:
@@ -596,10 +682,12 @@ def delete_verified_job(
         f"({exact_job_filter(job.job_id)}) AND "
         f"source_updated_at < {cutoff_exclusive_ms}"
     )
+    # partition=None sweeps every materialized bucket so rows of any shard
+    # bucket (including ones attributed after discovery) are deleted.
     session.delete(
         source_table,
         delete_query,
-        partition=job.bucket,
+        partition=None,
     )
     remaining = query_job_id_timestamps(
         session,
@@ -629,12 +717,12 @@ def rollback_archive_job_if_source_intact(
     if set(source) != set(job.source_updated_at_by_id):
         return False
     archive_partitions = set(list_partitions(session, archive_table))
-    if job.bucket not in archive_partitions:
+    if not set(job.buckets) & archive_partitions:
         return True
     session.delete(
         archive_table,
         exact_job_filter(job.job_id),
-        partition=job.bucket,
+        partition=None,
     )
     remaining = query_job_id_timestamps(
         session,
@@ -667,11 +755,11 @@ def run_archive(
             raise ValueError("archive_table_override is restricted to test profile")
         valid_test_archive_name = (
             archive_table_override.startswith("archived_")
-            and archive_table_override.endswith("_v2_landing_test")
+            and archive_table_override.endswith(f"_{TEST_LANDING_TABLE}")
         )
         if not valid_test_archive_name:
             raise ValueError(
-                "test archive override must match archived_*_v2_landing_test"
+                f"test archive override must match archived_*_{TEST_LANDING_TABLE}"
             )
         target = ArchiveTarget(
             profile=target.profile,
@@ -686,15 +774,18 @@ def run_archive(
     if max_jobs is not None and max_jobs <= 0:
         raise ValueError("max_jobs must be positive")
 
-    session = dldb.connect(
-        db_uri or default_config.tables.db_uri,
-        storage_options=default_config.s3.to_storage_options(),
-    )
+    # Landing (source + archive) and serving live in separate databases since
+    # the 2026.10 storage split; an explicit --db-uri overrides both.
+    landing_db_uri = db_uri or db_uri_for_table(target.source_table)
+    serving_db_uri = db_uri or DEFAULT_SERVING_DB_URI
+    session = _connect(landing_db_uri)
+    serving_session = _connect(serving_db_uri)
     try:
         verify_landing_layout(session, target.source_table)
-        verify_landing_layout(session, target.serving_table)
+        verify_serving_layout(serving_session, target.serving_table)
         jobs, excluded_reasons = discover_cold_jobs(
             session,
+            serving_session,
             source_table=target.source_table,
             serving_table=target.serving_table,
             cutoff_exclusive_ms=cutoff_exclusive_ms,
@@ -703,7 +794,8 @@ def run_archive(
         )
         summary: Dict[str, Any] = {
             "mode": "execute" if execute else "dry-run",
-            "database": db_uri or default_config.tables.db_uri,
+            "database": landing_db_uri,
+            "serving_database": serving_db_uri,
             "profile": target.profile,
             "source_table": target.source_table,
             "serving_table": target.serving_table,
@@ -715,7 +807,9 @@ def run_archive(
             "excluded_reasons": excluded_reasons,
             "requested_job_ids": sorted(set(job_ids or [])),
             "archived_jobs": [],
-            "affected_buckets": sorted({job.bucket for job in jobs}),
+            "affected_buckets": sorted(
+                {bucket for job in jobs for bucket in job.buckets}
+            ),
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
         if not execute or not jobs:
@@ -727,7 +821,7 @@ def run_archive(
         for index, job in enumerate(jobs, start=1):
             print(
                 f"[{index}/{len(jobs)}] Archiving {job.job_id!r}: "
-                f"rows={job.row_count}, bucket={job.bucket}"
+                f"rows={job.row_count}, buckets={list(job.buckets)}"
             )
             try:
                 copied = copy_job_to_archive(
@@ -763,11 +857,11 @@ def run_archive(
                         file=sys.stderr,
                     )
                 raise
-            affected_buckets.add(job.bucket)
+            affected_buckets.update(job.buckets)
             completed.append(
                 {
                     "job_id": job.job_id,
-                    "bucket": job.bucket,
+                    "buckets": list(job.buckets),
                     "rows": job.row_count,
                     "new_rows_copied": copied,
                 }
@@ -791,6 +885,7 @@ def run_archive(
         return summary
     finally:
         session.shutdown()
+        serving_session.shutdown()
 
 
 def main() -> int:
@@ -815,8 +910,8 @@ def main() -> int:
         choices=("test", "production", "prod"),
         default="test",
         help=(
-            "Select v2_landing_test/serving_test or the production pair. "
-            "The default is deliberately test-safe."
+            "Select landing_test/serving_test or the production pair "
+            "(wt_landing/wt_serving). The default is deliberately test-safe."
         ),
     )
     parser.add_argument(
@@ -837,7 +932,10 @@ def main() -> int:
     parser.add_argument(
         "--db-uri",
         default=None,
-        help="Database URI; defaults to configured WT_SDK_DB_URI.",
+        help=(
+            "Shared database URI override for both landing and serving; "
+            "defaults to the per-table databases (GPFS landing, S3 serving)."
+        ),
     )
     parser.add_argument(
         "--execute",

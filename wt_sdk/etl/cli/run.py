@@ -38,6 +38,8 @@ from wt_sdk.etl import (
     resolve_etl_state_db_uri,
 )
 from wt_sdk.etl.policy import trainability_policy_from_env_value
+from wt_sdk.trajectory_stats.service import TrajectoryStatsService
+from wt_sdk.trajectory_stats.store import TrajectoryStatsStore
 
 
 def _parse_time(value: str) -> int:
@@ -59,6 +61,7 @@ def _summary_payload(
     started_at_ms: int,
     ended_at_ms: int,
     serving_reward_positive_rows_by_job_id: dict[str, int] | None = None,
+    trajectory_stats: dict | None = None,
 ) -> dict:
     positive_counts = serving_reward_positive_rows_by_job_id
     payload = {
@@ -91,10 +94,14 @@ def _summary_payload(
         "landing_rows_updated": summary.landing_rows_updated,
         "serving_rows_upserted": summary.serving_rows_upserted,
         "job_ids": sorted(summary.job_ids),
+        "sub_job_ids": sorted(summary.sub_job_ids),
+        "successful_sub_job_ids": sorted(summary.successful_sub_job_ids),
+        "failed_sub_job_ids": sorted(summary.failed_sub_job_ids),
         "serving_reward_positive_rows": (
             sum(positive_counts.values()) if positive_counts is not None else None
         ),
         "serving_reward_positive_rows_by_job_id": positive_counts or {},
+        "trajectory_stats": trajectory_stats,
         "warning_count": summary.warning_count,
         "warnings": [asdict(warning) for warning in summary.warnings],
         "failures": [asdict(failure) for failure in summary.failures],
@@ -181,6 +188,16 @@ def _pending_dirty_sessions(
     """Return handoff sessions not already completed by normal serving discovery."""
 
     return dirty_sessions - serving_summary.successful_sessions
+
+
+def _run_trajectory_stats_update(client, session_keys: set[SessionKey]) -> dict:
+    """Update production statistics after serving rows have been published."""
+    with TrajectoryStatsStore() as store:
+        service = TrajectoryStatsService(client, store)
+        result = service.update_sessions(
+            (key.job_id, key.session_id) for key in sorted(session_keys)
+        )
+    return asdict(result)
 
 
 def _inspection_payload(
@@ -281,6 +298,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start-time", default=None, help="Manual inclusive range start.")
     parser.add_argument("--end-time", default=None, help="Manual inclusive range end.")
     parser.add_argument("--job-id", action="extend", nargs="+", default=None)
+    parser.add_argument(
+        "--sub-job-id",
+        default=None,
+        help=(
+            "Restrict a --job-id run to one write shard (split jobs) for "
+            "manual re-runs. Requires exactly one --job-id."
+        ),
+    )
     parser.add_argument("--session-id", action="extend", nargs="+", default=None)
     parser.add_argument(
         "--session",
@@ -336,6 +361,12 @@ def main() -> int:
         raise SystemExit("--session-id requires --job-id")
     if args.session_id and len(args.job_id) != 1:
         raise SystemExit("--session-id requires exactly one --job-id")
+    if args.sub_job_id and not args.job_id:
+        raise SystemExit("--sub-job-id requires --job-id")
+    if args.sub_job_id and len(args.job_id) != 1:
+        raise SystemExit("--sub-job-id requires exactly one --job-id")
+    if args.sub_job_id and args.session_id:
+        raise SystemExit("--sub-job-id cannot be combined with --session-id")
     if args.session and (args.job_id or args.session_id):
         raise SystemExit("--session cannot be combined with --job-id/--session-id")
     if args.end_time and not args.start_time:
@@ -419,6 +450,13 @@ def main() -> int:
                     summary = engine.run_sessions(
                         pipeline,
                         [SessionKey(args.job_id[0], session_id) for session_id in args.session_id],
+                        dry_run=args.dry_run,
+                    )
+                elif args.job_id and args.sub_job_id:
+                    summary = engine.run_job(
+                        pipeline,
+                        args.job_id[0],
+                        sub_job_id=args.sub_job_id,
                         dry_run=args.dry_run,
                     )
                 elif args.job_id:
@@ -512,6 +550,31 @@ def main() -> int:
                 summary.merge(immediate)
             if pipeline.mode is PipelineMode.LANDING:
                 dirty_sessions.update(summary.dirty_sessions)
+            trajectory_stats = None
+            if (
+                pipeline.mode is PipelineMode.SERVING
+                and table_config.profile == "production"
+                and not args.dry_run
+                and not unexpected_failure
+                and summary.successful_sessions
+            ):
+                try:
+                    trajectory_stats = _run_trajectory_stats_update(
+                        client,
+                        summary.successful_sessions,
+                    )
+                except Exception as exc:
+                    summary.add_failure(
+                        RecordFailure(
+                            record_id=None,
+                            job_id="",
+                            session_id="",
+                            stage_name="__trajectory_stats__",
+                            error_type=type(exc).__name__,
+                            message=f"failed to update trajectory statistics: {exc}",
+                        )
+                    )
+                    exit_code = 1
             serving_reward_positive_rows_by_job_id = None
             if (
                 pipeline.mode is PipelineMode.SERVING
@@ -547,6 +610,7 @@ def main() -> int:
                 serving_reward_positive_rows_by_job_id=(
                     serving_reward_positive_rows_by_job_id
                 ),
+                trajectory_stats=trajectory_stats,
             )
             _write_report(payload, args.report_dir)
             outputs.append(payload)

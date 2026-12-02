@@ -64,6 +64,17 @@ DEFAULT_DELIVERY_COLUMNS = (
     "meta_json",
     "tags",
     "blob_manifest",
+    # 2026.10 schema evolution v2 (gateway_metrics stays internal-only)
+    "job_name",
+    "eval",
+    "dataset",
+    "role",
+    "harness",
+    "training_results",
+    "analysis",
+    "weight_version",
+    "group_id",
+    "tokens_info",
 )
 
 
@@ -89,7 +100,8 @@ def build_config(serving_table: str = DEFAULT_SERVING_TABLE) -> GatewayConfig:
             profile="test" if is_test else "production",
             landing_table=TEST_LANDING_TABLE if is_test else DEFAULT_LANDING_TABLE,
             serving_table=serving_table,
-        )
+        ),
+        serving_only=True,
     )
 
 
@@ -328,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=ALLOWED_SERVING_TABLES,
         default=DEFAULT_SERVING_TABLE,
         help=(
-            "Serving table to export. Defaults to wind_tunnel_serving; "
+            "Serving table to export. Defaults to wt_serving; "
             "use serving_test for integration validation."
         ),
     )
