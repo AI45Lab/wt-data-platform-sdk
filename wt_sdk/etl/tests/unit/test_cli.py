@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+import wt_sdk.etl.chunked_runner as chunked_runner
 import wt_sdk.etl.cli.run as run_module
 from wt_sdk.etl import (
     ETLRunFailed,
@@ -308,8 +309,8 @@ def test_manual_etl_defaults_to_test_and_does_not_require_state_uri(
             assert sink_batch_size == 100
             assert trainability_policy is TrainabilityPolicy.NORMAL
 
-        def run_jobs(self, pipeline, job_ids, dry_run=False):
-            assert job_ids == ["job-1"]
+        def run_sessions(self, pipeline, session_keys, dry_run=False):
+            assert session_keys == [SessionKey("job-1", "session-1")]
             return RunSummary(
                 pipeline_name=pipeline.name,
                 pipeline_version=pipeline.version,
@@ -328,6 +329,8 @@ def test_manual_etl_defaults_to_test_and_does_not_require_state_uri(
             "example_pipeline",
             "--job-id",
             "job-1",
+            "--session-id",
+            "session-1",
             "--dry-run",
             "--report-dir",
             str(tmp_path),
@@ -364,8 +367,8 @@ def test_cli_reads_downgrade_policy_from_run_environment_and_reports_it(
             del client, checkpoint_store, session_batch_size, sink_batch_size
             captured["policy"] = trainability_policy
 
-        def run_jobs(self, pipeline, job_ids, dry_run=False):
-            del job_ids, dry_run
+        def run_sessions(self, pipeline, session_keys, dry_run=False):
+            del session_keys, dry_run
             return RunSummary(
                 pipeline_name=pipeline.name,
                 pipeline_version=pipeline.version,
@@ -387,6 +390,8 @@ def test_cli_reads_downgrade_policy_from_run_environment_and_reports_it(
             "example_pipeline",
             "--job-id",
             "job-1",
+            "--session-id",
+            "session-1",
             "--dry-run",
             "--report-dir",
             str(tmp_path),
@@ -798,8 +803,8 @@ def test_warning_only_pipeline_prints_report_and_returns_zero(
             del client, checkpoint_store, session_batch_size, sink_batch_size
             assert trainability_policy is TrainabilityPolicy.NORMAL
 
-        def run_jobs(self, pipeline, job_ids, dry_run=False):
-            del pipeline, job_ids, dry_run
+        def run_sessions(self, pipeline, session_keys, dry_run=False):
+            del pipeline, session_keys, dry_run
             return summary
 
     monkeypatch.setenv("WT_SDK_PROFILE", "test")
@@ -815,6 +820,8 @@ def test_warning_only_pipeline_prints_report_and_returns_zero(
             "example_pipeline",
             "--job-id",
             "job-1",
+            "--session-id",
+            "session-1",
             "--report-dir",
             str(tmp_path),
         ],
@@ -879,8 +886,8 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
             del client, checkpoint_store, session_batch_size, sink_batch_size
             del trainability_policy
 
-        def run_jobs(self, pipeline, job_ids, dry_run=False):
-            del pipeline, job_ids, dry_run
+        def run_sessions(self, pipeline, session_keys, dry_run=False):
+            del pipeline, session_keys, dry_run
             return summary
 
         def count_serving_reward_positive_rows(self, job_ids):
@@ -908,6 +915,8 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
             "example_pipeline",
             "--job-id",
             "job-a",
+            "--session-id",
+            "session-1",
             "--confirm-production",
             "--report-dir",
             str(tmp_path),
@@ -924,3 +933,169 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
         assert "stats unavailable" in payload["failures"][-1]["message"]
     else:
         assert payload["status"] == "SUCCEEDED"
+
+
+def test_parser_defaults_chunk_size_to_50():
+    args = run_module.build_parser().parse_args(
+        ["--pipeline", "landing_enrichment_pipeline"]
+    )
+
+    assert args.chunk_size == 50
+
+
+def test_whole_job_mode_dispatches_to_chunk_parent_without_normal_client(
+    monkeypatch,
+    capsys,
+    tmp_path,
+):
+    captured = {}
+
+    def run_chunked(pipelines, **kwargs):
+        captured["pipelines"] = pipelines
+        captured.update(kwargs)
+        return [{"status": "SUCCEEDED", "pipeline_run_id": "chunked-run"}], 0
+
+    monkeypatch.setattr(chunked_runner, "run_chunked_pipelines", run_chunked)
+    monkeypatch.setattr(
+        run_module,
+        "WTGatewayClient",
+        lambda *args, **kwargs: pytest.fail("normal worker client must not be created"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "--pipeline",
+            "landing_enrichment_pipeline",
+            "--profile",
+            "test",
+            "--job-id",
+            "job-a",
+            "job-b",
+            "--chunk-size",
+            "20",
+            "--session-batch-size",
+            "10",
+            "--sink-batch-size",
+            "20",
+            "--report-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert run_module.main() == 0
+    assert json.loads(capsys.readouterr().out)[0]["pipeline_run_id"] == "chunked-run"
+    assert captured["job_ids"] == ["job-a", "job-b"]
+    assert captured["chunk_size"] == 20
+    assert captured["session_batch_size"] == 10
+    assert captured["sink_batch_size"] == 20
+
+
+@pytest.mark.parametrize("chunk_size", ["0", "-1"])
+def test_invalid_chunk_size_is_rejected_before_client_creation(monkeypatch, chunk_size):
+    monkeypatch.setattr(
+        run_module,
+        "WTGatewayClient",
+        lambda *args, **kwargs: pytest.fail("client must not be created"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "--pipeline",
+            "landing_enrichment_pipeline",
+            "--job-id",
+            "job-a",
+            "--chunk-size",
+            chunk_size,
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="--chunk-size must be positive"):
+        run_module.main()
+
+
+def test_whole_job_production_guard_runs_before_chunk_parent(monkeypatch):
+    monkeypatch.setenv("WT_SDK_PROFILE", "production")
+    monkeypatch.setattr(
+        chunked_runner,
+        "run_chunked_pipelines",
+        lambda *args, **kwargs: pytest.fail("chunk parent must not start"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "--pipeline",
+            "landing_enrichment_pipeline",
+            "--job-id",
+            "job-a",
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="refusing production ETL writes"):
+        run_module.main()
+
+
+def test_chunk_worker_skips_reward_scan_and_never_reenters_parent(
+    monkeypatch,
+    tmp_path,
+):
+    pipeline = run_module.load_pipeline("landing_to_serving_pipeline")
+    summary = RunSummary(
+        pipeline_name=pipeline.name,
+        pipeline_version=pipeline.version,
+        mode=pipeline.mode,
+        job_ids={"job-a"},
+    )
+
+    class FakeClient:
+        def __init__(self, config):
+            self.config = config
+
+        def close(self):
+            return None
+
+    class FakeEngine:
+        def __init__(self, client, **kwargs):
+            del client, kwargs
+
+        def run_sessions(self, pipeline, session_keys, dry_run=False):
+            del pipeline, dry_run
+            assert session_keys == [SessionKey("job-a", "s1")]
+            return summary
+
+        def count_serving_reward_positive_rows(self, job_ids):
+            del job_ids
+            pytest.fail("chunk worker must skip the whole-job reward scan")
+
+    monkeypatch.setenv("WT_SDK_PROFILE", "production")
+    monkeypatch.setattr(run_module, "WTGatewayClient", FakeClient)
+    monkeypatch.setattr(run_module, "ETLEngine", FakeEngine)
+    monkeypatch.setattr(
+        chunked_runner,
+        "run_chunked_pipelines",
+        lambda *args, **kwargs: pytest.fail("session worker must not recursively chunk"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "--pipeline",
+            "landing_to_serving_pipeline",
+            "--job-id",
+            "job-a",
+            "--session-id",
+            "s1",
+            "--skip-serving-reward-count",
+            "--confirm-production",
+            "--report-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert run_module.main() == 0

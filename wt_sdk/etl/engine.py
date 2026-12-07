@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional, Sequence
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ from .models import (
 )
 from .policy import TrainabilityPolicy, normalize_trainability_policy
 from .pipeline import PipelineDefinition
+from .rss import self_rss_snapshot
 from .stage import SessionKey
 
 
@@ -33,6 +34,15 @@ DEFAULT_READ_MAX_ATTEMPTS = 3
 DEFAULT_READ_RETRY_BASE_DELAY_SECONDS = 1.0
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _ShardDiscovery:
+    duration_ms: float = 0.0
+    row_count: int = 0
+    session_keys: set[SessionKey] = field(default_factory=set)
+    failures: list[RecordFailure] = field(default_factory=list)
+    query_failed: bool = False
 
 
 class ETLEngine:
@@ -299,17 +309,15 @@ class ETLEngine:
             raise ETLRunFailed(summary)
         return summary
 
-    def _run_job_shard(
+    def _discover_job_shard(
         self,
         pipeline: PipelineDefinition,
         normalized_job_id: str,
         shard: str,
-        *,
-        summary: RunSummary,
-        dry_run: bool,
-    ) -> None:
-        """Discover and process one write shard of a job, in place on ``summary``."""
+    ) -> _ShardDiscovery:
+        """Read and validate one job shard without executing any stages."""
 
+        discovery = _ShardDiscovery()
         source_table = self.client.config.tables.landing_table
         discovery_filters = [
             f"job_id = '{_escape_sql(normalized_job_id)}'",
@@ -329,23 +337,23 @@ class ETLEngine:
                 deserialize_json=False,
             )
         except Exception as exc:
-            summary.add_failure(
+            discovery.query_failed = True
+            discovery.failures.append(
                 _read_failure(
                     SessionKey(normalized_job_id, ""),
                     "__discovery__",
                     exc,
                 )
             )
-            return
+            return discovery
         finally:
-            summary.discovery_duration_ms += _elapsed_ms(discovery_started_ns)
-        summary.discovery_rows += len(rows)
-        keys: set[SessionKey] = set()
-        discovery_failures: list[RecordFailure] = []
+            discovery.duration_ms = _elapsed_ms(discovery_started_ns)
+
+        discovery.row_count = len(rows)
         for row in rows:
             session_id = str(row.get("session_id") or "").strip()
             if not session_id:
-                discovery_failures.append(
+                discovery.failures.append(
                     RecordFailure(
                         record_id=_optional_string(row.get("id")),
                         job_id=normalized_job_id,
@@ -356,16 +364,73 @@ class ETLEngine:
                     )
                 )
                 continue
-            keys.add(SessionKey(normalized_job_id, session_id))
+            discovery.session_keys.add(SessionKey(normalized_job_id, session_id))
+        return discovery
+
+    def discover_job_sessions(
+        self,
+        pipeline: PipelineDefinition,
+        job_ids: Iterable[str],
+        *,
+        summary: Optional[RunSummary] = None,
+    ) -> set[SessionKey]:
+        """Discover whole-job sessions, optionally retaining discovery metadata."""
+
+        normalized_job_ids = sorted(
+            {job_id.strip() for job_id in job_ids if job_id.strip()}
+        )
+        if not normalized_job_ids:
+            raise ValueError("at least one non-empty job_id is required")
+        discovery_summary = self._new_summary(pipeline)
+        session_keys: set[SessionKey] = set()
+        for job_id in normalized_job_ids:
+            discovery_summary.job_ids.add(job_id)
+            for shard in self.client.resolve_sub_jobs(job_id):
+                failed_rows_before = discovery_summary.failed_rows
+                discovery = self._discover_job_shard(pipeline, job_id, shard)
+                discovery_summary.discovery_duration_ms += discovery.duration_ms
+                discovery_summary.discovery_rows += discovery.row_count
+                discovery_summary.sub_job_ids.add(shard)
+                for failure in discovery.failures:
+                    discovery_summary.add_failure(failure)
+                if discovery_summary.failed_rows == failed_rows_before:
+                    discovery_summary.successful_sub_job_ids.add(shard)
+                else:
+                    discovery_summary.failed_sub_job_ids.add(shard)
+                session_keys.update(discovery.session_keys)
+        if summary is not None:
+            summary.merge(discovery_summary)
+        if discovery_summary.failed_rows:
+            raise ETLRunFailed(discovery_summary)
+        return session_keys
+
+    def _run_job_shard(
+        self,
+        pipeline: PipelineDefinition,
+        normalized_job_id: str,
+        shard: str,
+        *,
+        summary: RunSummary,
+        dry_run: bool,
+    ) -> None:
+        """Discover and process one write shard of a job, in place on ``summary``."""
+
+        discovery = self._discover_job_shard(pipeline, normalized_job_id, shard)
+        summary.discovery_duration_ms += discovery.duration_ms
+        summary.discovery_rows += discovery.row_count
+        if discovery.query_failed:
+            for failure in discovery.failures:
+                summary.add_failure(failure)
+            return
         processed = self._process_session_keys(
             pipeline,
-            keys,
+            discovery.session_keys,
             dry_run=dry_run,
             refresh_latest=False,
             sub_job_id=shard,
         )
         summary.merge(processed)
-        for failure in discovery_failures:
+        for failure in discovery.failures:
             summary.add_failure(failure)
 
     def run_jobs(
@@ -824,14 +889,22 @@ class ETLEngine:
                     for result in persisted:
                         summary.add_session(result, dry_run=dry_run)
                 checkout_latest = False
+                rss = self_rss_snapshot()
                 logger.info(
                     "ETL session batch completed: pipeline=%s job_id=%s "
-                    "batch_sessions=%d processed_sessions=%d failed_sessions=%d",
+                    "batch_number=%d batch_count=%d batch_sessions=%d "
+                    "processed_sessions=%d failed_sessions=%d "
+                    "self_rss_bytes=%s self_peak_rss_bytes=%s rss_source=%s",
                     pipeline.name,
                     job_id,
+                    offset // self.session_batch_size + 1,
+                    (len(job_keys) + self.session_batch_size - 1) // self.session_batch_size,
                     len(batch),
                     summary.sessions_processed,
                     summary.sessions_failed,
+                    rss.rss_bytes,
+                    rss.peak_rss_bytes,
+                    rss.source,
                 )
                 if batch_failed and refresh_latest and offset == 0:
                     break

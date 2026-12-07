@@ -276,6 +276,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=50,
+        help=(
+            "Total sessions per isolated child process in whole --job-id mode; "
+            "does not change --session-batch-size."
+        ),
+    )
+    parser.add_argument(
         "--sink-batch-size",
         type=int,
         default=100,
@@ -322,6 +331,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--confirm-production", action="store_true")
+    parser.add_argument(
+        "--skip-serving-reward-count",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--state-db-uri", default=None)
     parser.add_argument("--checkpoint-table", default=None)
     parser.add_argument("--report-dir", default="etl_reports")
@@ -387,8 +401,12 @@ def main() -> int:
         raise SystemExit("--settle-delay-seconds must be non-negative")
     if args.session_batch_size <= 0:
         raise SystemExit("--session-batch-size must be positive")
+    if args.chunk_size <= 0:
+        raise SystemExit("--chunk-size must be positive")
     if args.sink_batch_size <= 0:
         raise SystemExit("--sink-batch-size must be positive")
+    if args.skip_serving_reward_count and not (args.job_id and args.session_id):
+        raise SystemExit("--skip-serving-reward-count is internal to chunked session workers")
 
     table_config = TableConfig(
         profile=args.profile,
@@ -408,6 +426,27 @@ def main() -> int:
     trainability_policy = trainability_policy_from_env_value(
         os.getenv("TRAINABILITY_DOWNGRADE_LABEL")
     )
+    if args.job_id and not args.session_id and not args.sub_job_id:
+        from wt_sdk.etl.chunked_runner import ChunkedRunnerError, run_chunked_pipelines
+
+        try:
+            outputs, exit_code = run_chunked_pipelines(
+                pipelines,
+                job_ids=args.job_id,
+                table_config=table_config,
+                trainability_policy=trainability_policy,
+                session_batch_size=args.session_batch_size,
+                sink_batch_size=args.sink_batch_size,
+                report_dir=args.report_dir,
+                chunk_size=args.chunk_size,
+                dry_run=args.dry_run,
+                confirm_production=args.confirm_production,
+            )
+        except ChunkedRunnerError as exc:
+            raise SystemExit(f"chunked ETL coordination failed: {exc}") from exc
+        print(json.dumps(outputs, ensure_ascii=False, indent=2, sort_keys=True))
+        return exit_code
+
     client = WTGatewayClient(GatewayConfig(tables=table_config))
     checkpoint_store = None
     outputs = []
@@ -579,6 +618,7 @@ def main() -> int:
             if (
                 pipeline.mode is PipelineMode.SERVING
                 and not args.dry_run
+                and not args.skip_serving_reward_count
                 and not unexpected_failure
                 and summary.job_ids
             ):
