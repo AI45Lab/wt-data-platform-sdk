@@ -189,6 +189,17 @@ def _token_pair(container: object, input_name: str, output_name: str) -> Optiona
 
 
 def _extract_token_value(row: Mapping[str, object]) -> Optional[int]:
+    tokens_info = _decode_json(row.get("tokens_info"))
+    for input_name, output_name in (
+        ("prompt_tokens", "completion_tokens"),
+        ("input_tokens", "output_tokens"),
+    ):
+        total = _token_pair(tokens_info, input_name, output_name)
+        if total is not None:
+            return total
+
+    # tokens_info is not populated by every writer yet. Fall back per row so
+    # legacy and partially migrated jobs retain their existing behavior.
     meta = _decode_json(row.get("meta_json"))
     response = _decode_json(row.get("response"))
 

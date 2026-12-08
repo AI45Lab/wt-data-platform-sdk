@@ -23,6 +23,7 @@ LANDING_METRIC_COLUMNS = [
     "session_id",
     "sub_job_id",
     "step_id",
+    "tokens_info",
     "meta_json",
     "response",
     "messages",

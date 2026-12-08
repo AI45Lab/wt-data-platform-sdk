@@ -207,6 +207,19 @@ def test_update_sessions_combines_split_shards_and_recomputes_whole_category():
     assert category["total_steps_max"] == 2
 
 
+def test_update_sessions_reads_tokens_info_and_prefers_it_over_legacy_usage():
+    row = landing_row(JOB_ID, "s1", 1, 999)
+    row["tokens_info"] = {"prompt_tokens": 7, "completion_tokens": 3}
+    client = FakeClient(landing_rows=[row])
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    service.update_sessions([(JOB_ID, "s1")], updated_at_ms=UPDATED_AT_MS)
+
+    assert "tokens_info" in client.queries[1]["columns"]
+    assert store.session_writes[0][0]["total_tokens"] == 10
+
+
 def test_update_sessions_paginates_each_shard_with_bounded_id_payload_pages():
     shards = [f"{JOB_ID}#a", f"{JOB_ID}#b"]
     rows = [

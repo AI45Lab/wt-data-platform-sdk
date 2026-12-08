@@ -24,6 +24,7 @@ def _payload(value):
 def landing_row(
     step_id,
     *,
+    tokens_info=None,
     meta=None,
     response=None,
     messages=None,
@@ -39,6 +40,7 @@ def landing_row(
         "session_id": session_id,
         "sub_job_id": sub_job_id,
         "step_id": step_id,
+        "tokens_info": None if tokens_info is None else _payload(tokens_info),
         "meta_json": None if meta is None else _payload(meta),
         "response": None if response is None else _payload(response),
         "messages": _payload(messages),
@@ -140,6 +142,75 @@ def test_opencode_openai_usage_fallback_and_tool_calls():
 
     assert_metric(result, "total_tokens", 7012, METRIC_STATUS_VALID)
     assert_metric(result, "tool_calls", 1, METRIC_STATUS_VALID)
+
+
+@pytest.mark.parametrize(
+    "tokens_info",
+    [
+        {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+        {"input_tokens": "7", "output_tokens": 8.0},
+    ],
+)
+def test_tokens_info_is_preferred_over_legacy_token_sources(tokens_info):
+    result = compute(
+        [
+            landing_row(
+                1,
+                tokens_info=tokens_info,
+                meta={"prompt_tokens": 100, "completion_tokens": 50},
+                response={"usage": {"input_tokens": 500, "output_tokens": 200}},
+            )
+        ]
+    )
+
+    assert_metric(result, "total_tokens", 15, METRIC_STATUS_VALID)
+
+
+@pytest.mark.parametrize(
+    "tokens_info",
+    [
+        "{bad",
+        {"prompt_tokens": 10},
+        {"prompt_tokens": -1, "completion_tokens": 2},
+        {"total_tokens": 15},
+    ],
+)
+def test_unusable_tokens_info_falls_back_to_legacy_token_sources(tokens_info):
+    result = compute(
+        [
+            landing_row(
+                1,
+                tokens_info=tokens_info,
+                response={"usage": {"input_tokens": 7, "output_tokens": 8}},
+            )
+        ]
+    )
+
+    assert_metric(result, "total_tokens", 15, METRIC_STATUS_VALID)
+
+
+def test_token_sources_can_vary_by_row_within_one_session():
+    result = compute(
+        [
+            landing_row(
+                1,
+                tokens_info={"prompt_tokens": 10, "completion_tokens": 2},
+                response={"role": "assistant", "content": []},
+            ),
+            landing_row(
+                2,
+                tokens_info={"prompt_tokens": 999},
+                response={"usage": {"input_tokens": 3, "output_tokens": 4}},
+            ),
+            landing_row(
+                3,
+                meta={"prompt_tokens": 5, "completion_tokens": 5},
+                response={"role": "assistant", "content": []},
+            ),
+        ]
+    )
+
+    assert_metric(result, "total_tokens", 29, METRIC_STATUS_VALID)
 
 
 def test_meta_response_usage_is_fallback_not_an_additional_request():
