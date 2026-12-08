@@ -6,7 +6,7 @@
 #   0 4 * * * /home/heshan/wt-data-platform-sdk/scripts/ops/scheduled_maintain.sh \
 #     >> /home/heshan/wt-data-platform-sdk/maintain_logs/cron.log 2>&1
 #
-# Usage: scheduled_maintain.sh [table ...]   (default: wind_tunnel_landing)
+# Usage: scheduled_maintain.sh [table ...]   (default: wt_landing)
 set -u
 
 REPO_DIR="${REPO_DIR:-$HOME/wt-data-platform-sdk}"
@@ -24,7 +24,7 @@ HEALTH_CHECK="$REPO_DIR/scripts/ops/bucket_health_check.py"
 MAINTAIN="$REPO_DIR/scripts/ops/maintain_table_indexes.py"
 
 if [ $# -eq 0 ]; then
-    set -- wind_tunnel_landing
+    set -- wt_landing
 fi
 
 mkdir -p "$LOG_DIR"
@@ -40,7 +40,7 @@ fi
 # Nightly maintenance tolerates slow S3: huge version-dir LISTs on XSKY can
 # exceed lance's per-request default (observed 120s failures on 2026-10-25).
 # Only this job gets the raised timeout; interactive writers keep defaults.
-export WT_SDK_S3_REQUEST_TIMEOUT="${WT_SDK_S3_REQUEST_TIMEOUT:-300}"
+export WT_SDK_S3_REQUEST_TIMEOUT="${WT_SDK_S3_REQUEST_TIMEOUT:-120}"
 
 # Always import wt_sdk from THIS repo, not whatever the python env's editable
 # install points at (hosts may share the env with other services).
@@ -74,7 +74,7 @@ for table in "$@"; do
         --table "$table" \
         "${partition_args[@]}" \
         --dldb-model debug \
-        --cleanup-older-than-hours 24 \
+        --cleanup-older-than-hours 1 \
         >>"$log_file" 2>&1 &
     maintain_pid=$!
 
@@ -105,16 +105,17 @@ for table in "$@"; do
     fi
 done
 
-# Env-config table maintenance (unpartitioned SimpleTable; runs serially after
-# the landing loop). Override the profile with ENV_CONFIG_PROFILE=test.
+# Env-config table maintenance (HASH(job_id)-partitioned table on the GPFS
+# env-config database; runs serially after the landing loop). Like the landing
+# default above, scheduled maintenance always targets production explicitly,
+# independently of WT_SDK_PROFILE in .env.
 ENV_CONFIG_MAINTAIN="$REPO_DIR/scripts/ops/maintain_env_config_indexes.py"
-ENV_CONFIG_PROFILE="${ENV_CONFIG_PROFILE:-production}"
 ts=$(date +%Y%m%d_%H%M%S)
-env_log_file="$LOG_DIR/maintain_env_config_${ENV_CONFIG_PROFILE}_${ts}.log"
-echo "=== $(date -Is) env-config maintain profile=$ENV_CONFIG_PROFILE ===" | tee -a "$env_log_file"
+env_log_file="$LOG_DIR/maintain_env_config_production_${ts}.log"
+echo "=== $(date -Is) env-config maintain table=wt_env_config ===" | tee -a "$env_log_file"
 "$PYTHON_BIN" "$ENV_CONFIG_MAINTAIN" \
-    --profile "$ENV_CONFIG_PROFILE" \
-    --cleanup-older-than-hours 24 \
+    --table wt_env_config \
+    --cleanup-older-than-hours 1 \
     >>"$env_log_file" 2>&1
 env_status=$?
 echo "=== $(date -Is) env-config maintain exited with $env_status, log: $env_log_file ===" | tee -a "$env_log_file"

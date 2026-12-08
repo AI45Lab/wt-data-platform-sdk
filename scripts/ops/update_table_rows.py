@@ -40,16 +40,10 @@ from wt_sdk.config import (
     TableConfig,
     default_config,
 )
-from wt_sdk.core.schemas import LANDING_SCHEMA
+from wt_sdk.core.schemas import JSON_STRING_COLUMNS, LANDING_SCHEMA
 
 
-JSON_COLUMNS = {
-    "messages",
-    "response",
-    "chosen_trace",
-    "rejected_trace",
-    "meta_json",
-}
+JSON_COLUMNS = set(JSON_STRING_COLUMNS)
 PROTECTED_COLUMNS = {
     "id",
     "job_id",
@@ -82,12 +76,14 @@ def profile_table_name(profile: str, table_role: str) -> str:
 def build_config(profile: str, db_uri: str | None = None) -> GatewayConfig:
     """Build a profile-pinned config that ignores explicit table-name env overrides."""
     canonical_profile = normalize_profile(profile)
-    tables = TableConfig(
-        profile=canonical_profile,
-        db_uri=db_uri or default_config.tables.db_uri,
-        landing_table=profile_table_name(canonical_profile, "landing"),
-        serving_table=profile_table_name(canonical_profile, "serving"),
-    )
+    tables_kwargs = {
+        "profile": canonical_profile,
+        "landing_table": profile_table_name(canonical_profile, "landing"),
+        "serving_table": profile_table_name(canonical_profile, "serving"),
+    }
+    if db_uri:
+        tables_kwargs["db_uri"] = db_uri
+    tables = TableConfig(**tables_kwargs)
     return GatewayConfig(
         s3=default_config.s3,
         tables=tables,
@@ -233,10 +229,12 @@ def update_and_verify(
             id_predicate = ids_filter(batch, job_id)
             update_predicate = f"({source_query}) AND ({id_predicate})"
             if table_role == "landing":
+                # No explicit partition: landing is HASH(sub_job_id) since job
+                # splitting, so the SDK rewrites the job_id predicate into
+                # sub_job_id predicates and resolves the shard buckets itself.
                 client.update_landing(
                     filter_query=update_predicate,
                     updates=dict(updates),
-                    partition=job_id,
                 )
             else:
                 resolved_partition = (
@@ -248,7 +246,7 @@ def update_and_verify(
                     if job_id is not None
                     else None
                 )
-                client.session.update(
+                client.session_for(table_name).update(
                     table_name,
                     update_predicate,
                     effective_updates,
@@ -260,7 +258,9 @@ def update_and_verify(
                 table_name,
                 id_predicate,
                 ["id", *updates.keys()],
-                partition=job_id,
+                # Serving stays HASH(job_id); landing resolves via the
+                # rewritten job_id filter, so no explicit partition there.
+                partition=job_id if table_role != "landing" else None,
             )
             verified += sum(
                 all(values_equal(row.get(column), value) for column, value in updates.items())
@@ -278,7 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         required=True,
         choices=("test", "prod", "production"),
-        help="Select v2_landing_test/serving_test or the production pair.",
+        help="Select landing_test/serving_test or the production pair.",
     )
     parser.add_argument(
         "--table",
@@ -299,7 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--db-uri",
         default=None,
-        help="Database URI (default: configured WT_SDK_DB_URI).",
+        help="Database URI (default: the database hosting the selected profile's tables).",
     )
     parser.add_argument(
         "--dry-run",

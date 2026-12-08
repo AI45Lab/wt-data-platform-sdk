@@ -6,7 +6,7 @@
 
 本文面向 ETL pipeline 的使用、测试与运维。如果要开发或接入新 stage，请直接阅读
 [`README_STAGE_DEVELOPMENT.md`](README_STAGE_DEVELOPMENT.md)，其中包含 stage contract、
-依赖声明、接入步骤、单元测试和 `v2_landing_test` 集成测试规范；本文不再重复这些内容。
+依赖声明、接入步骤、单元测试和 `landing_test` 集成测试规范；本文不再重复这些内容。
 
 ETL 的 runtime、CLI、运维/检查工具、文档和测试全部收敛在 `wt_sdk/etl/`：业务规则放在
 `stages/`，pipeline 放在 `pipelines/`，入口放在 `cli/`，fixture/只读检查工具放在 `tools/`，
@@ -98,7 +98,8 @@ ETL 的正确运行要求以下约束始终成立：
   一行变化后完整加载 session；内置 serving pipeline 按 session 分组，但直接加载其中
   `is_trainable=true` 的行，因为当前三个 serving stage 都只依赖并发布这些行。
 - discovery 之外的 session load 也使用 pipeline 的 `source_columns` 投影，不再默认读取整张
-  28 列 schema。Enrichment 当前只读取 stage/校验所需的 12 列；serving 仍需保留完整行 upsert
+  28 列 schema。Enrichment 当前只读取 stage/校验所需的 13 列，包含流式完成检查所需的
+  `response`；serving 仍需保留完整行 upsert
   所需字段，但跳过由 pipeline 必然重建的 `chosen_trace`、`tags`、`search_text` 和由 SDK
   自动刷新的 `serving_updated_at`。新增 pipeline 若自定义投影，必须保证 stage 输入和最终
   serving 完整行都能由 source columns 与 stage outputs 覆盖。
@@ -160,7 +161,7 @@ incremental 模式会使用 checkpoint。
 
 | Pipeline | 模式 | 当前 stage | 当前状态 |
 | --- | --- | --- | --- |
-| `landing_enrichment_pipeline` | landing 原地更新 | `update_is_trainable`、`freecot` | v6；完整 session 上计算 trainability，并在后续 stage 中补充可用的 Claude/GPT reasoning。 |
+| `landing_enrichment_pipeline` | landing 原地更新 | `update_is_trainable`、`freecot` | v7；完整 session 上计算 trainability，并在后续 stage 中补充可用的 Claude/GPT reasoning。 |
 | `landing_to_serving_pipeline` | landing → serving | `build_chosen_trace`、`derive_job_tags`、`build_search_text` | v3；可用于现有 OpenCode 轨迹，仅处理 `is_trainable is True` 的行。 |
 
 `build_chosen_trace` 将 `messages + response` 写入 `chosen_trace`；`derive_job_tags` 从
@@ -386,7 +387,7 @@ run 结构化查询、告警、重试次数和保留周期，再增加单独的 
 | `--list-pipelines` | 可选 | 列出 `wt_sdk/etl/pipelines/` 下可用 pipeline 名称；不需要 `--pipeline`/profile。 | `--list-pipelines` |
 | `--list-stages` | 可选，默认关闭 | 加载并校验所选 pipeline，输出 stage、字段、顺序和依赖边；不创建 SDK client。 | `--pipeline landing_to_serving_pipeline --list-stages` |
 | `--validate-only` | 可选，默认关闭 | 只做 pipeline/stage DAG 静态校验；不访问数据库、不执行 transform。 | `--validate-only` |
-| `--landing-table` | 可选，按 profile | 覆盖 source landing 逻辑表名。 | `--landing-table v2_landing_test` |
+| `--landing-table` | 可选，按 profile | 覆盖 source landing 逻辑表名。 | `--landing-table landing_test` |
 | `--serving-table` | 可选，按 profile | 覆盖 serving 目标逻辑表名。 | `--serving-table serving_test` |
 | `--page-size` | 可选，默认 `1000` | 每页轻量 discovery 行数；不是 session scope 截断大小，跨 page 的同一 session 会去重并整组加载。 | `--page-size 500` |
 | `--session-batch-size` | 可选，默认 `25` | 每次源表查询合并加载的 session scope 数；stage 仍逐个 session scope 执行。 | `--session-batch-size 25` |
@@ -415,15 +416,15 @@ pipeline 之前。
 
 | `WT_SDK_PROFILE` | 业务表 | Checkpoint 表 |
 | --- | --- | --- |
-| `test` | `v2_landing_test` / `serving_test` | `etl_checkpoints_test` |
-| `production` | `wind_tunnel_landing` / `wind_tunnel_serving` | `wind_tunnel_etl_checkpoints` |
+| `test` | `landing_test` / `serving_test` | `etl_checkpoints_test` |
+| `production` | `wt_landing` / `wt_serving` | `wind_tunnel_etl_checkpoints` |
 
 它们不是直接通过原生 LanceDB API 定义或访问的；SDK 使用 PyArrow schema 描述字段，并统一
 通过 `dldb` 创建、查询和 upsert，底层物理存储仍由 dldb/LanceDB 管理。
 
-ETL 控制数据不放进只承载轨迹数据的 `s3://wind-tunnel-dldb`。约定使用新的独立 database
-URI `s3://wind-tunnel-etl`，未来的 failure/control 表也放在这里。2026-08-05 的只读 catalog
-检查确认旧轨迹库里没有 checkpoint 表；本次代码变更不会自动创建新的 S3 database/table。
+ETL 控制数据不放进只承载轨迹数据的业务库（GPFS landing / S3 serving）。约定使用独立的
+database URI `s3://wind-tunnel-etl`，未来的 failure/control 表也放在这里。2026-08-05 的只读
+catalog 检查确认旧轨迹库里没有 checkpoint 表；本次代码变更不会自动创建新的 S3 database/table。
 
 Schema 定义位于 `wt_sdk/etl/checkpoint.py` 的 `ETL_CHECKPOINT_SCHEMA`：
 

@@ -36,8 +36,11 @@ Copy [.env.example](.env.example) into the integrating service as .env, replace 
 
 ```bash
 # .env
-WT_SDK_DB_URI=s3://your-dldb-bucket
-WT_SDK_ENV_CONFIG_DB_URI=s3://your-env-config-bucket
+# Optional: landing/env-config live on a local (GPFS) path, serving on S3.
+# Unset, they default to the platform's split-stack locations.
+WT_SDK_LANDING_DB_URI=/mnt/shared-storage-user/adpc-share/wt-data-platform/landing
+WT_SDK_SERVING_DB_URI=s3://wt-data-platform
+WT_SDK_ENV_CONFIG_DB_URI=/mnt/shared-storage-user/adpc-share/wt-data-platform/env-config
 WT_SDK_S3_ENDPOINT=http://your-s3-endpoint:8060
 WT_SDK_S3_ALLOW_HTTP=true
 AWS_ACCESS_KEY_ID=replace-with-your-access-key
@@ -58,8 +61,9 @@ python your_service.py
 For CI, systemd, Kubernetes, or another deployment system, inject the same variables directly:
 
 ```bash
-export WT_SDK_DB_URI=s3://your-dldb-bucket
-export WT_SDK_ENV_CONFIG_DB_URI=s3://your-env-config-bucket
+export WT_SDK_LANDING_DB_URI=/mnt/shared-storage-user/adpc-share/wt-data-platform/landing
+export WT_SDK_SERVING_DB_URI=s3://wt-data-platform
+export WT_SDK_ENV_CONFIG_DB_URI=/mnt/shared-storage-user/adpc-share/wt-data-platform/env-config
 export WT_SDK_S3_ENDPOINT=http://your-s3-endpoint:8060
 export WT_SDK_S3_ALLOW_HTTP=true
 export AWS_ACCESS_KEY_ID=replace-with-your-access-key
@@ -78,6 +82,31 @@ services:
       - .env
 ```
 
+### Serving-only clients
+
+Read-only gateways and delivery exporters that never access landing can opt in to
+a single serving connection:
+
+```python
+from wt_sdk import GatewayConfig, TableConfig, WTGatewayClient
+
+config = GatewayConfig(
+    tables=TableConfig(profile="production"),
+    serving_only=True,
+)
+client = WTGatewayClient(config)
+```
+
+This mode connects only to `WT_SDK_SERVING_DB_URI` (or its explicit/default
+value), so the process needs S3 access but no GPFS mount or landing connection.
+Any attempt to access a landing table raises `RuntimeError` instead of opening
+a fallback connection. The delivery export and dataset-count scripts enable
+this mode automatically.
+
+The default is `serving_only=False`: existing clients still eagerly connect to
+both landing and serving, including the existing shared-session behavior when
+both roles use the same database URI.
+
 ### Table Profiles
 
 `WT_SDK_PROFILE` selects default logical tables. Explicit `GatewayConfig`
@@ -85,8 +114,8 @@ values and method arguments such as `search(table="...")` take precedence.
 
 | Profile | Landing table | Serving table | Environment-config table | ETL checkpoint table (only when ETL runs) |
 | --- | --- | --- | --- | --- |
-| `test` or omitted | `v2_landing_test` | `serving_test` | `env_config_test` | `etl_checkpoints_test` |
-| `production` or `prod` | `wind_tunnel_landing` | `wind_tunnel_serving` | `evaluation_env_config` | `wind_tunnel_etl_checkpoints` |
+| `test` or omitted | `landing_test` | `serving_test` | `env_test` | `etl_checkpoints_test` |
+| `production` or `prod` | `wt_landing` | `wt_serving` | `wt_env_config` | `wind_tunnel_etl_checkpoints` |
 
 Omitting `WT_SDK_PROFILE` safely defaults to `test`. Production access must be
 selected explicitly with `production` or `prod`.
@@ -100,7 +129,7 @@ Missing it does not affect `WT_SDK_PROFILE` resolution. When the ETL state
 database is used, the same profile selects the checkpoint table shown above.
 
 `EnvConfigManager` uses the separate `WT_SDK_ENV_CONFIG_DB_URI` database. The
-same profile selects `env_config_test` or `evaluation_env_config`; an explicit
+same profile selects `env_test` or `wt_env_config`; an explicit
 `table_name=` overrides the profile, and an explicit `db_uri=` overrides the
 environment-config database URI. The endpoint and AWS credentials above are
 shared by both databases.
@@ -134,7 +163,9 @@ def message(role: str, text: str) -> dict:
     return {"role": role, "content": text}
 
 
-job_id = "evaluation-run-001"       # One evaluation run and HASH partition key
+job_id = "evaluation-run-001"       # One evaluation run; the user-visible task id.
+                                     # (Landing partitions on sub_job_id, which the
+                                     #  SDK auto-sets to job_id for non-split jobs.)
 session_id = str(uuid.uuid4())      # One agent trajectory
 created_at = int(time.time())
 
@@ -180,6 +211,8 @@ with WTGatewayClient() as client:
         deserialize_json=True,  # Return JSON columns as dict/list values.
     )
     first_step_id = trajectory[0]["step_id"]  # query_data() returns List[dict].
+    # Landing partitions on sub_job_id; non-split jobs self-reference job_id,
+    # so job_id doubles as the partition value here.
     job_row_count = client.count_landing(partition=job_id)
 
     # Prefer this pruned lookup when both job_id and id are known.
@@ -345,14 +378,23 @@ keep IDs globally unique and must never move an existing ID to another `job_id`.
 The append/add `ingest_serving(_batch)` methods remain available and
 also stamp `serving_updated_at`.
 
-For landing reward or status patches that do not need to rewrite wide payload
-columns, pass `insert_missing=False` to `upsert_landing()` or
-`upsert_landing_batch()`. The SDK sends only the fields supplied by the
-`LandingRecord` (plus the match columns and refreshed `source_updated_at`) to
-dldb. Existing matching rows are patched in place; missing IDs are ignored and
-new HASH buckets are not created. All records in one batch must contain the
-same set of supplied fields. This mode is landing-only. Serving ETL continues
-to use the default complete-row upsert:
+For narrow patches that do not need to rewrite wide payload columns, pass
+`insert_missing=False` to `upsert_landing()`, `upsert_landing_batch()`,
+`upsert_serving()`, or `upsert_serving_batch()`. Existing matching rows are
+patched in place; unmatched keys are ignored and new HASH buckets are not
+created. All records in one batch must contain the same set of supplied fields.
+An explicitly supplied `None` clears that field, while omitted fields retain
+their existing values.
+
+For landing, the SDK submits the supplied `LandingRecord` fields plus the match
+columns, refreshed `source_updated_at`, and the `sub_job_id` routing column.
+For serving, only explicitly supplied fields are patched, except that
+`created_at`, `dt`, `source_updated_at`, and `sub_job_id` are protected (unless
+one is explicitly used as a custom match key). The default match keys are
+`job_id` + `id`; `job_id` is also retained for HASH routing. A caller-supplied
+`serving_updated_at` is ignored: the SDK generates one publication timestamp
+per batch and always submits it. Other supplied fields, including JSON strings
+such as `analysis` and `training_results`, are submitted normally:
 
 ```python
 with WTGatewayClient() as client:
@@ -361,10 +403,24 @@ with WTGatewayClient() as client:
         match_columns=("job_id", "id"),
         insert_missing=False,
     )
+
+    analysis_patch = ServingRecord(
+        dataset_type="RL",
+        id="serving-1",
+        job_id="evaluation-run-001",
+        created_at=0,  # Required by the model; protected in serving partial mode.
+        analysis='{"score": 0.9}',
+        training_results='{"status": "complete"}',
+    )
+    client.upsert_serving(analysis_patch, insert_missing=False)
 ```
 
 The default remains `insert_missing=True` for backward compatibility: an
 unmatched row is inserted and a matched row is replaced by the complete row.
+ETL should keep this complete-row publication behavior. Partial updates do not
+establish field ownership or protect fields from later complete-row writes: a
+subsequent full-row ETL republish can still overwrite serving-only fields such
+as `analysis` or `training_results`.
 
 The repository now includes the ETL v1 engine, durable per-bucket checkpoints,
 manual backfill modes, and the built-in chosen-trace/tag stages. Contributors
@@ -417,10 +473,14 @@ job:
 ```python
 with WTGatewayClient() as client:
     summary = client.maintain_table_indexes(
-        "wind_tunnel_landing",
+        "wt_landing",
         partitions=["evaluation-run-001"],
     )
 ```
+
+On landing the `partitions` values are sub_job_ids (hash buckets are derived
+from them); a non-split job's single sub_job_id equals its job_id, so the value
+above works as-is. For a split job pass each `"{job_id}#{suffix}"` shard id.
 
 This creates missing configured indexes and runs dldb optimize so appended rows
 enter existing indexes. Use `all_partitions=True` only for scheduled full-table
@@ -443,6 +503,14 @@ accept `table=client.config.tables.serving_table`. `get_by_id()`, `search()`, an
 `export_data_batches()` default to serving. Include `job_id` in filters whenever
 possible for HASH bucket pruning.
 
+Job splitting: `job_id` always names the complete, user-visible task. Landing is
+partitioned on the internal write shard `sub_job_id` — the SDK fills it with
+`job_id` when a record omits it (non-split jobs self-reference their job_id);
+split jobs write `"{job_id}#{suffix}"` shards registered in the env table's
+`sub_job_ids`. The SDK rewrites job_id-only landing filters into
+`sub_job_id IN (shards)` and prunes to those buckets; `job_id` remains the
+partition key of serving. `resolve_sub_jobs(job_id)` exposes the shard list.
+
 `query_data()` and `get_by_id()` omit null table columns by default. Pass
 `exclude_none=False` to retain them. All row-returning read APIs keep JSON as
 strings by default; `deserialize_json=True` returns Python values while
@@ -454,7 +522,7 @@ information-schema record and reuses its logical-table wrapper and opened
 physical bucket objects. The SDK does not reconstruct or pin dldb wrappers.
 This applies to reads, writes, index maintenance, and scripts built on the
 client; it does not cache query results or change `checkout_latest`. Code that
-mutates the logical catalog through `client.session` must call
+mutates the logical catalog through `client.session_for(table_name)` must call
 `client.invalidate_table_cache(table_name)` before the next SDK operation.
 
 ## Client Interface
@@ -468,10 +536,11 @@ mutates the logical catalog through `client.session` must call
 | upsert_landing(record, *, match_columns=None, insert_missing=True) / upsert_landing_batch(records, *, match_columns=None, insert_missing=True) | Complete landing upsert by default; with `insert_missing=False`, patch only supplied fields on existing rows and ignore missing IDs. Defaults to `job_id` + `id` matching. |
 | query_data(filter_query, ..., table=None, exclude_none=True, deserialize_json=False) | Query landing by default, or a named table; always return `List[dict]`. |
 | update_landing(filter_query, updates, ..., touch_source_updated_at=True) | Patch matching rows and refresh `source_updated_at` by default. SDK timestamps, `id`, `created_at`, and `job_id` are protected. |
-| count_landing(partition=None) | Count rows, optionally in one raw job_id or hash bucket. |
+| count_landing(partition=None) | Count rows, optionally in one raw sub_job_id value or hash bucket. |
 | delete_landing(filter_query) | Delete matching landing records. |
+| resolve_sub_jobs(job_id) | List a job's write shards (sub_job_ids); non-split jobs return [job_id]. |
 
-query_data() and update_landing() accept a raw partition="job-id" for compatibility. On HASH tables the SDK converts it to the bucket and adds a job_id predicate. Prefer putting job_id in filter_query explicitly.
+query_data() and update_landing() accept a raw partition value for compatibility; on landing it is a sub_job_id (job_id works for non-split jobs) and the SDK converts it to the bucket and adds a sub_job_id predicate. Prefer putting job_id in filter_query explicitly: the SDK expands it to the job's env-registered sub_job_ids and still prunes to exactly those buckets.
 
 For an ordered or limited landing query, include job_id in filter_query. Cross-bucket order_by + limit is not a global merge sort in the current dldb partition model.
 
@@ -505,12 +574,12 @@ partitions.
 | Method | Purpose |
 | --- | --- |
 | ingest_serving(record) / ingest_serving_batch(records) | Append processed serving records and stamp `serving_updated_at`. |
-| upsert_serving(record, *, match_columns=None) / upsert_serving_batch(records, *, match_columns=None) | ETL publication by dldb match keys (default `job_id` + `id`); preserve `source_updated_at` and refresh `serving_updated_at`. |
+| upsert_serving(record, *, match_columns=None, insert_missing=True) / upsert_serving_batch(records, *, match_columns=None, insert_missing=True) | Complete ETL publication by dldb match keys (default `job_id` + `id`); preserve `source_updated_at` and refresh `serving_updated_at`. With `insert_missing=False`, patch only supplied fields and ignore unmatched keys. |
 | query_data(filter_query, ..., table=serving_table, exclude_none=True, deserialize_json=False) | Query serving with the same filtering and HASH pruning behavior; always return `List[dict]`. |
 | count_serving(partition=None) / delete_serving(filter_query) | Operate on serving data. |
-| search(query, ..., deserialize_json=False, checkout_latest=True) | Search serving `search_text`, optionally constrained by tags/SQL filters; user `%`, `_`, and `\\` characters are treated literally. |
+| search(query, ..., deserialize_json=False, checkout_latest=True, columns=None) | Search serving `search_text`, optionally constrained by tags/SQL filters; user `%`, `_`, and `\\` characters are treated literally. Optionally project only list-view columns; the default returns complete rows. |
 | get_tags_distribution() | Return serving tag frequencies. |
-| get_by_id(record_id, table=None, exclude_none=True, deserialize_json=False) | Return one compact dictionary from serving by default, or exactly one named table. |
+| get_by_id(record_id, table=None, exclude_none=True, deserialize_json=False, checkout_latest=False) | Return one compact dictionary from serving by default, or exactly one named table; long-lived readers can opt into the latest snapshot. |
 | pull_data(..., table=None, deserialize_json=False) / iter_data_batches(..., table=None, deserialize_json=False) | Read landing by default, or a named table, with manual-page or automatic-batch iteration. |
 | export_data_batches(filter_query="", ..., table=None, deserialize_json=False) | Reliably export a fixed ID manifest from serving by default; validates each exact-ID batch. |
 
@@ -522,8 +591,8 @@ current result frame.
 ### Environment Configs
 
 Environment configs live in the separate database selected by
-`WT_SDK_ENV_CONFIG_DB_URI`. `WT_SDK_PROFILE` selects `env_config_test` for test
-or `evaluation_env_config` for production. An explicit `table_name=` overrides
+`WT_SDK_ENV_CONFIG_DB_URI`. `WT_SDK_PROFILE` selects `env_test` for test
+or `wt_env_config` for production. An explicit `table_name=` overrides
 the profile. Read APIs default to `checkout_latest=True` so a long-lived gateway
 process can see configs written by a launcher process after the gateway started.
 
@@ -532,8 +601,17 @@ from wt_sdk import EnvConfigManager
 
 test_envs = EnvConfigManager()  # test is the safe default
 production_envs = EnvConfigManager(profile="production")
-explicit_envs = EnvConfigManager(table_name="evaluation_env_config")
+explicit_envs = EnvConfigManager(table_name="wt_env_config")
 ```
+
+Environment configs also support the optional string fields `description`,
+`primary_category`, `secondary_category`, and `env_meta_data`, plus the nullable
+boolean `is_successed`. They can be provided to `save_config()` /
+`upsert_config()` and changed through the update APIs; `get_env_configs()` and
+`get_all_env_configs()` return them. `is_successed` returns `True`, `False`, or
+`None` when no success status has been recorded, and has a configured BTREE
+index for filtering. In particular, `env_meta_data` is stored and returned as a
+string, not automatically JSON-encoded or decoded like `env_params`.
 
 | Method | Purpose |
 | --- | --- |
@@ -550,11 +628,33 @@ names. The exact table name selects the landing or serving index definitions.
 Callers must provide raw job IDs/HASH bucket integers or `all_partitions=True`;
 the method creates missing indexes and runs dldb optimize by default.
 
-The two unpartitioned environment-config tables use their own database and
-maintenance command. The default database URI is
-`s3://wind-tunnel-env-config`, overridden by `WT_SDK_ENV_CONFIG_DB_URI` or
-`--db-uri`. Inspect production fragment and index health without modifying the
-table:
+For more frequent old-version cleanup with dldb>=1.1.11, `--cleanup-only` calls dldb
+`cleanup_old_versions()` directly for each selected bucket. It skips index
+inspection/creation, fragment compaction, index refreshes, coverage collection,
+and full `optimize()`:
+
+```bash
+# Clean only the landing bucket resolved from this sub_job_id/job_id
+python scripts/ops/maintain_table_indexes.py \
+  --table wt_landing --partition job-123 \
+  --cleanup-only --cleanup-older-than-hours 24
+
+# Clean only the serving bucket resolved from this job_id
+python scripts/ops/maintain_table_indexes.py \
+  --table wt_serving --partition job-123 \
+  --cleanup-only --cleanup-older-than-hours 24
+```
+
+Cleanup-only complements rather than replaces the daily full maintenance run:
+the default command still creates missing indexes, compacts fragments, refreshes
+indexes, and cleans old versions. Both modes require `--partition` (repeatable)
+or `--all-partitions` and default to a 24-hour retention window.
+
+The two HASH(job_id)-partitioned environment-config tables use their own
+database and maintenance command. The default database URI is the GPFS
+env-config path (`/mnt/shared-storage-user/adpc-share/wt-data-platform/env-config`),
+overridden by `WT_SDK_ENV_CONFIG_DB_URI` or `--db-uri`. Inspect production
+fragment and index health without modifying the table:
 
 ```bash
 python scripts/inspect/show_env_config_status.py --profile production
@@ -581,6 +681,20 @@ cleans old versions according to dldb's retention policy, and refreshes index
 coverage. Use `--no-optimize` only when the operation should create missing
 indexes without the full maintenance pass.
 
+For old-version cleanup alone, preview the targets and then run cleanup-only:
+
+```bash
+python scripts/ops/maintain_env_config_indexes.py \
+  --profile production --cleanup-only --dry-run
+python scripts/ops/maintain_env_config_indexes.py \
+  --profile production --cleanup-only --cleanup-older-than-hours 24
+```
+
+The env command automatically cleans every materialized HASH bucket, or the
+whole table for a legacy unpartitioned table. Its cleanup-only mode does not
+inspect/create indexes, collect coverage, or run full `optimize()`; dry-run only
+reports those targets and does not write to the database.
+
 ## Timing and Metrics
 
 ```bash
@@ -606,10 +720,12 @@ The timing test writes a readable JSONL example to the ignored
 
 ### Real DLDB/S3 integration tests
 
-Integration tests write a few uniquely scoped rows to the existing `v2_landing_test`
-and `serving_test` tables, then clean and verify them in `finally`. They target
-these explicit test tables independently of `WT_SDK_PROFILE`; `WT_SDK_DB_URI`
-chooses the database. Both tables must use the current `HASH(job_id)` schema.
+Integration tests write a few uniquely scoped rows to the `landing_test` and
+`serving_test` tables, then clean and verify them in `finally`. They target
+these explicit test tables independently of `WT_SDK_PROFILE`; each role uses its
+own database (landing on GPFS, serving on S3 `s3://wt-data-platform`). Both
+tables must use the current schema: landing is `HASH(sub_job_id)` and serving
+is `HASH(job_id)`.
 
 ```bash
 set -a && source .env && set +a
@@ -639,13 +755,13 @@ python scripts/ops/table_manager.py list
 python scripts/ops/table_manager.py list --db-uri s3://my-dldb-bucket
 
 # Inspect schema, partition metadata, and scalar indexes
-python scripts/ops/table_manager.py show-schema wind_tunnel_landing
+python scripts/ops/table_manager.py show-schema wt_landing
 
 # List physical dldb/Lance tables behind a logical table
-python scripts/ops/table_manager.py show-physical v2_landing_test
+python scripts/ops/table_manager.py show-physical landing_test
 
 # Inspect the production environment-config table
-python scripts/ops/table_manager.py show-schema evaluation_env_config \
+python scripts/ops/table_manager.py show-schema wt_env_config \
   --db-uri "$WT_SDK_ENV_CONFIG_DB_URI"
 
 # Environment-config initialization defaults to the test profile and is destructive
@@ -657,11 +773,11 @@ python scripts/ops/init_evaluation_env_table.py \
   --profile production --dry-run
 
 # Interactive delete: type the exact table name, then DROP
-python scripts/ops/table_manager.py drop v2_landing_test
+python scripts/ops/table_manager.py drop landing_test
 
 # Non-interactive delete: repeat the exact target
-python scripts/ops/table_manager.py drop v2_landing_test \
-  --force --confirm-table v2_landing_test
+python scripts/ops/table_manager.py drop landing_test \
+  --force --confirm-table landing_test
 
 # Delete one HASH bucket from a disposable test table
 python scripts/ops/table_manager.py drop serving_test --partition 42
@@ -682,89 +798,89 @@ only the selected columns and computes uniqueness in the script.
 
 ```bash
 # Count rows
-python scripts/inspect/query_data.py --table wind_tunnel_landing --count
+python scripts/inspect/query_data.py --table wt_landing --count
 
 # Count one exact job_id using HASH bucket pruning
-python scripts/inspect/query_data.py --table wind_tunnel_landing \
+python scripts/inspect/query_data.py --table wt_landing \
   --query "job_id = 'job-001'" --count
 
 # List all distinct job IDs and their count
-python scripts/inspect/query_data.py --table wind_tunnel_landing \
+python scripts/inspect/query_data.py --table wt_landing \
   --distinct job_id
 
 # Count distinct sessions inside one job without printing every value
-python scripts/inspect/query_data.py --table wind_tunnel_landing \
+python scripts/inspect/query_data.py --table wt_landing \
   --query "job_id = 'job-001'" \
   --distinct session_id \
   --count
 
 # List distinct job/session combinations and dump them to JSON
-python scripts/inspect/query_data.py --table wind_tunnel_landing \
+python scripts/inspect/query_data.py --table wt_landing \
   --query "job_id LIKE '%panjia%'" \
   --distinct "job_id,session_id" \
   --output ./artifacts/panjia_distinct_sessions.json
 
 # Query the test environment-config table; both env table names automatically
 # use WT_SDK_ENV_CONFIG_DB_URI
-python scripts/inspect/query_data.py --table env_config_test \
+python scripts/inspect/query_data.py --table env_test \
   --query "job_id = 'job-001'" \
   --columns "id,job_id,env_id,env_name,group_id,finished" \
   --limit 20
 
 # Count production environment configs for one job
-python scripts/inspect/query_data.py --table evaluation_env_config \
+python scripts/inspect/query_data.py --table wt_env_config \
   --query "job_id = 'job-001'" --count
 
 # Dump environment configs to a local JSON file
-python scripts/inspect/query_data.py --table evaluation_env_config \
+python scripts/inspect/query_data.py --table wt_env_config \
   --query "job_id = 'job-001'" \
   --output ./artifacts/job_001_env_configs.json
 
 # Query selected columns
-python scripts/inspect/query_data.py --table v2_landing_test \
+python scripts/inspect/query_data.py --table landing_test \
   --query "job_id = 'job-001'" --columns "id,session_id,step_id,is_terminal"
 
 # Count rows matching a SQL filter
-python scripts/inspect/query_data.py --table wind_tunnel_landing \
+python scripts/inspect/query_data.py --table wt_landing \
   --query "job_id LIKE '%panjia%' AND is_trainable = true" --count
 
 # Decode and inspect JSON payload columns without display truncation
-python scripts/inspect/query_data.py --table v2_landing_test --limit 1 \
+python scripts/inspect/query_data.py --table landing_test --limit 1 \
   --show-nested --no-truncate
 
 # Dump one sample row to a local JSON file, expanding JSON payload columns
-python scripts/inspect/query_data.py --table v2_landing_test \
+python scripts/inspect/query_data.py --table landing_test \
   --query "job_id = 'job-001'" --limit 1 \
   --output ./artifacts/landing_job_001_sample.json
 
 # Dump selected production rows to a local JSON file
-python scripts/inspect/query_data.py --table wind_tunnel_landing \
+python scripts/inspect/query_data.py --table wt_landing \
   --query "job_id LIKE '%panjia%' AND is_trainable = true" \
   --columns "id,job_id,session_id,step_id,source_updated_at" \
   --output ./artifacts/panjia_trainable_rows.json
 
 # Show expected versus existing scalar indexes by partition
-python scripts/inspect/show_table_indexes.py v2_landing_test
+python scripts/inspect/show_table_indexes.py landing_test
 
 # Show aggregate fragment statistics and index coverage for selected HASH buckets
-python scripts/inspect/show_partition_status.py --table v2_landing_test \
+python scripts/inspect/show_partition_status.py --table landing_test \
   --partition 34 --partition 94
 
 # Inspect every logical bucket, including buckets that have not materialized yet
 python scripts/inspect/show_partition_status.py \
-  --table wind_tunnel_landing --all-partitions
+  --table wt_landing --all-partitions
 
 # Column definitions and STATE meanings are documented in scripts/README.md.
 
 # Scan a logical table for duplicate IDs
-python scripts/inspect/scan_duplicate_id.py --table v2_landing_test --max-output 100
+python scripts/inspect/scan_duplicate_id.py --table landing_test --max-output 100
 
 # Legacy diagnostic for payload decode failures in pre-JSON-schema data
-python scripts/inspect/scan_landing_nested_decode.py --table v2_landing_test
+python scripts/inspect/scan_landing_nested_decode.py --table landing_test
 
 # Inspect serving tags and ETL-generated search text
-python scripts/inspect/get_unique_tags.py --table wind_tunnel_serving
-python scripts/inspect/check_search_text.py --table wind_tunnel_serving
+python scripts/inspect/get_unique_tags.py --table wt_serving
+python scripts/inspect/check_search_text.py --table wt_serving
 ```
 
 ### Cleanup and Indexes
@@ -775,19 +891,19 @@ preview/count columns during dry-runs.
 
 ```bash
 # Preview matching landing data before deletion
-python scripts/ops/cleanup_data.py --table v2_landing_test \
+python scripts/ops/cleanup_data.py --table landing_test \
   --query "job_id = 'job-001'" --dry-run
 
 # Delete matching test data
-python scripts/ops/cleanup_data.py --table v2_landing_test \
+python scripts/ops/cleanup_data.py --table landing_test \
   --query "job_id = 'job-001'"
 
 # Preview dirty test env config rows; this table automatically uses WT_SDK_ENV_CONFIG_DB_URI
-python scripts/ops/cleanup_data.py --table env_config_test \
+python scripts/ops/cleanup_data.py --table env_test \
   --query "job_id = 'gateway'" --dry-run
 
 # Delete dirty test env config rows after preview
-python scripts/ops/cleanup_data.py --table env_config_test \
+python scripts/ops/cleanup_data.py --table env_test \
   --query "job_id = 'gateway'"
 
 # Preview and patch filtered landing rows in the test profile
@@ -802,11 +918,11 @@ python scripts/ops/update_table_rows.py --profile prod --table serving \
 
 # Create missing indexes and optimize every existing landing bucket
 python scripts/ops/maintain_table_indexes.py \
-  --table wind_tunnel_landing --all-partitions
+  --table wt_landing --all-partitions
 
 # Create missing indexes and optimize every existing serving bucket
 python scripts/ops/maintain_table_indexes.py \
-  --table wind_tunnel_serving --all-partitions
+  --table wt_serving --all-partitions
 ```
 
 `update_table_rows.py` only targets the active landing/serving table selected

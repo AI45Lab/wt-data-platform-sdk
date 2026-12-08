@@ -1,8 +1,8 @@
 """
 Evaluation Environment Config Schema.
 
-Defines the shared schema for the production ``evaluation_env_config`` and
-test ``env_config_test`` tables stored in LanceDB.
+Defines the shared schema for the production ``wt_env_config`` and
+test ``env_test`` tables stored in LanceDB.
 
 Schema matches the original SQLite schema from evaluation platform:
 - id: Auto-increment ID
@@ -14,6 +14,14 @@ Schema matches the original SQLite schema from evaluation platform:
 - env_params: User-defined parameters (JSON)
 - image: Docker image for the environment
 - created_at: Creation timestamp
+- sub_job_ids: Write shard ids for split jobs (JSON string array).
+  Written once at task creation by the job creator, read-only afterwards.
+  Empty/None for non-split jobs.
+- description: Human-readable environment description.
+- primary_category: Primary environment category.
+- secondary_category: Secondary environment category.
+- env_meta_data: Additional environment metadata (string).
+- is_successed: Optional environment success status.
 """
 import pyarrow as pa
 
@@ -45,7 +53,26 @@ EVALUATION_ENV_SCHEMA = pa.schema([
 
     # Creation timestamp (Unix timestamp)
     pa.field('created_at', pa.int64(), nullable=False),
+
+    # 2026.10 job splitting: list of write shard ids, stored as a JSON
+    # string array (same storage pattern as env_params). Only rows of split
+    # jobs carry a value; written once at task creation, never updated.
+    pa.field('sub_job_ids', pa.string(), nullable=True),
+
+    pa.field('description', pa.string(), nullable=True),
+    pa.field('primary_category', pa.string(), nullable=True),
+    pa.field('secondary_category', pa.string(), nullable=True),
+    pa.field('env_meta_data', pa.string(), nullable=True),
+    pa.field('is_successed', pa.bool_(), nullable=True),
 ])
+
+
+# 2026.10 job splitting: partition the env table by job_id (HASH).
+# Every env read path filters by job_id first, so this enables partition
+# pruning for the SDK's job_id -> sub_job_ids resolution lookups.
+EVALUATION_ENV_PARTITION_COLUMN = "job_id"
+EVALUATION_ENV_PARTITION_TYPE = "HASH"
+EVALUATION_ENV_PARTITIONS = 128
 
 
 # Index configuration for the table
@@ -56,4 +83,5 @@ SCALAR_INDEX_COLUMNS = [
     "job_id",     # For job-scoped config reads and cleanup
     "group_id",   # For grouping queries (GRPO)
     "finished",   # For filtering by completion status
+    "is_successed",  # For filtering by environment success status
 ]

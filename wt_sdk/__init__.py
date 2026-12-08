@@ -43,6 +43,7 @@ from wt_sdk.config import (
 )
 from wt_sdk.client import WTGatewayClient
 from wt_sdk.env_config_client import EnvConfigManager
+from wt_sdk.sharding import landing_bucket_for, plan_shards
 from wt_sdk.models import (
     # Common models
     ImageUrl,
@@ -64,7 +65,7 @@ from wt_sdk.models import (
 from wt_sdk.utils import S3Uploader
 
 
-__version__ = "0.7.5"
+__version__ = "0.8.3"
 
 __all__ = [
     # Version
@@ -77,6 +78,9 @@ __all__ = [
     # Clients
     "WTGatewayClient",
     "EnvConfigManager",
+    # Sharding
+    "plan_shards",
+    "landing_bucket_for",
     # Common models
     "ImageUrl",
     "InputAudio",

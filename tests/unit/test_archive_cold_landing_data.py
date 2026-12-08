@@ -53,7 +53,7 @@ def test_default_archive_table_uses_shanghai_calendar_date():
     value = archive.default_archive_table(
         now=datetime(2026, 8, 24, 16, 30, tzinfo=ZoneInfo("UTC"))
     )
-    assert value == "archived_20260825_wind_tunnel_landing"
+    assert value == "archived_20260825_wt_landing"
 
 
 def test_resolve_archive_target_is_test_safe_and_uses_test_archive_name():
@@ -63,9 +63,9 @@ def test_resolve_archive_target_is_test_safe_and_uses_test_archive_name():
     )
 
     assert target.profile == "test"
-    assert target.source_table == "v2_landing_test"
+    assert target.source_table == "landing_test"
     assert target.serving_table == "serving_test"
-    assert target.archive_table == "archived_20260825_v2_landing_test"
+    assert target.archive_table == "archived_20260825_landing_test"
 
 
 def test_evaluate_cold_job_requires_complete_enriched_whole_job():
@@ -73,14 +73,14 @@ def test_evaluate_cold_job_requires_complete_enriched_whole_job():
     job, reason = archive.evaluate_cold_job(
         _job_frame(),
         job_id=job_id,
-        bucket=7,
+        buckets=(3, 7),
         cutoff_exclusive_ms=1_000,
     )
 
     assert reason is None
     assert job is not None
     assert job.job_id == job_id
-    assert job.bucket == 7
+    assert job.buckets == (3, 7)
     assert job.row_count == 2
     assert job.max_source_updated_at == 200
     assert job.trainable_ids == frozenset({"row-2"})
@@ -98,7 +98,7 @@ def test_evaluate_cold_job_rejects_unsafe_jobs(frame, reason_fragment):
     job, reason = archive.evaluate_cold_job(
         frame,
         job_id="dataset#harness#model#task#20260801",
-        bucket=7,
+        buckets=(7,),
         cutoff_exclusive_ms=1_000,
     )
 
@@ -110,7 +110,7 @@ def test_verify_serving_publication_requires_matching_source_version(monkeypatch
     job, _ = archive.evaluate_cold_job(
         _job_frame(),
         job_id="dataset#harness#model#task#20260801",
-        bucket=7,
+        buckets=(7,),
         cutoff_exclusive_ms=1_000,
     )
     assert job is not None
@@ -160,13 +160,14 @@ def test_dry_run_discovers_without_creating_archive(monkeypatch):
     job, _ = archive.evaluate_cold_job(
         _job_frame(),
         job_id="dataset#harness#model#task#20260801",
-        bucket=7,
+        buckets=(7,),
         cutoff_exclusive_ms=1_000,
     )
     assert job is not None
 
     monkeypatch.setattr(archive.dldb, "connect", lambda *args, **kwargs: session)
     monkeypatch.setattr(archive, "verify_landing_layout", lambda *args, **kwargs: None)
+    monkeypatch.setattr(archive, "verify_serving_layout", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         archive,
         "discover_cold_jobs",
@@ -182,9 +183,9 @@ def test_dry_run_discovers_without_creating_archive(monkeypatch):
         "resolve_archive_target",
         lambda profile: archive.ArchiveTarget(
             profile="test",
-            source_table="v2_landing_test",
+            source_table="landing_test",
             serving_table="serving_test",
-            archive_table="archived_20260825_v2_landing_test",
+            archive_table="archived_20260825_landing_test",
         ),
     )
 
@@ -198,8 +199,8 @@ def test_dry_run_discovers_without_creating_archive(monkeypatch):
         profile="test",
     )
 
-    assert result["archive_table"] == "archived_20260825_v2_landing_test"
-    assert result["source_table"] == "v2_landing_test"
+    assert result["archive_table"] == "archived_20260825_landing_test"
+    assert result["source_table"] == "landing_test"
     assert result["eligible_jobs"] == 1
     assert result["eligible_rows"] == 2
     assert result["affected_buckets"] == [7]
@@ -224,7 +225,7 @@ def test_rollback_removes_staged_archive_only_when_source_is_intact(monkeypatch)
     job, _ = archive.evaluate_cold_job(
         _job_frame(),
         job_id="dataset#harness#model#task#20260801",
-        bucket=7,
+        buckets=(7,),
         cutoff_exclusive_ms=1_000,
     )
     assert job is not None
@@ -253,13 +254,44 @@ def test_rollback_removes_staged_archive_only_when_source_is_intact(monkeypatch)
     assert archive.rollback_archive_job_if_source_intact(
         session,
         job=job,
-        source_table="v2_landing_test",
-        archive_table="archived_20260825_wind_tunnel_landing",
+        source_table="landing_test",
+        archive_table="archived_20260825_wt_landing",
     ) is True
+    # Deletes sweep every materialized shard bucket (partition=None).
     assert session.deleted == [
         (
-            "archived_20260825_wind_tunnel_landing",
+            "archived_20260825_wt_landing",
             "job_id = 'dataset#harness#model#task#20260801'",
-            7,
+            None,
         )
     ]
+
+
+def test_verify_serving_publication_uses_job_id_serving_bucket(monkeypatch):
+    """Serving stays HASH(job_id): its bucket differs from landing shard buckets."""
+    job, _ = archive.evaluate_cold_job(
+        _job_frame(),
+        job_id="dataset#harness#model#task#20260801",
+        buckets=(3, 7),
+        cutoff_exclusive_ms=1_000,
+    )
+    assert job is not None
+
+    captured = {}
+
+    def fake_query_partition(session, *, table_name, partition, query, columns, **kwargs):
+        captured["partition"] = partition
+        return pd.DataFrame([{"id": "row-2", "source_updated_at": 200}])
+
+    monkeypatch.setattr(archive, "query_partition", fake_query_partition)
+    valid, _ = archive.verify_serving_publication(
+        object(),
+        job=job,
+        serving_table="serving_test",
+        serving_partitions=set(),
+    )
+    assert valid is True
+    assert captured["partition"] == (
+        archive.stable_hash(job.job_id) % archive.SERVING_PARTITIONS
+    )
+    assert captured["partition"] not in job.buckets

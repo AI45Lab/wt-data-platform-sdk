@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Migrate landing rows from incorrect job_id values to corrected job_id values.
 
-This script does not update job_id in place. job_id is the HASH partition key,
-so a safe fix is copy-to-new-job-id and verify. It intentionally never deletes
-old rows; run a separate cleanup after reviewing the migration result.
+This script does not update job_id in place. Landing is HASH-partitioned on
+``sub_job_id`` (job splitting; non-split rows self-reference their job_id), so
+an in-place job_id edit would break shard routing. The safe fix remains
+copy-to-new-job-id and verify; copies are written with
+``sub_job_id = new_job_id`` (non-split semantics). It intentionally never
+deletes old rows; run a separate cleanup after reviewing the migration result.
 
 Fill JOB_ID_MAPPING before production use, or pass --mapping-json/--mapping-file
 for one-off validation.
@@ -25,6 +28,7 @@ from wt_sdk.config import (
     TEST_SERVING_TABLE,
     GatewayConfig,
     TableConfig,
+    db_uri_for_table,
     default_config,
 )
 from wt_sdk.models import LandingRecord
@@ -75,7 +79,7 @@ def build_config(profile: str, db_uri: str | None = None) -> GatewayConfig:
     canonical_profile = normalize_profile(profile)
     tables = TableConfig(
         profile=canonical_profile,
-        db_uri=db_uri or default_config.tables.db_uri,
+        db_uri=db_uri or db_uri_for_table(landing_table_for_profile(canonical_profile)),
         landing_table=landing_table_for_profile(canonical_profile),
         serving_table=serving_table_for_profile(canonical_profile),
     )
@@ -197,7 +201,14 @@ def migrate_batch(
             )
         if record.id in already_present_ids:
             continue
-        migrated.append(record.model_copy(update={"job_id": new_job_id}))
+        # model_copy bypasses validators, so sub_job_id must be set
+        # explicitly: copying keeps the old shard id, which both breaks
+        # HASH(sub_job_id) routing and fails SDK upsert validation.
+        migrated.append(
+            record.model_copy(
+                update={"job_id": new_job_id, "sub_job_id": new_job_id}
+            )
+        )
     return migrated
 
 
@@ -300,7 +311,7 @@ def main() -> int:
     parser.add_argument(
         "--db-uri",
         default=None,
-        help="Database URI. Defaults to configured WT_SDK_DB_URI.",
+        help="Database URI. Defaults to the database hosting the selected landing table.",
     )
     parser.add_argument(
         "--batch-size",
