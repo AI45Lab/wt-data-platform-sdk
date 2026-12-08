@@ -191,7 +191,7 @@ def test_update_sessions_combines_split_shards_and_recomputes_whole_category():
     assert "sub_job_id" not in query["filter_query"]
     assert query["partition"] == shards[0]
     assert query["columns"] == ["id"]
-    assert query["limit"] == 100
+    assert query["limit"] == 1000
     assert query["order_by"] == "id"
     assert query["checkout_latest"] is True
     assert client.queries[1]["columns"][0] == "id"
@@ -238,6 +238,7 @@ def test_update_sessions_paginates_each_shard_with_bounded_id_payload_pages():
         [(JOB_ID, "s1"), (JOB_ID, "s2")],
         updated_at_ms=UPDATED_AT_MS,
         landing_page_size=2,
+        landing_id_page_size=2,
     )
 
     assert result.sessions_updated == 2
@@ -267,6 +268,48 @@ def test_update_sessions_paginates_each_shard_with_bounded_id_payload_pages():
     assert all(query["checkout_latest"] is False for query in client.queries[1:])
 
 
+@pytest.mark.parametrize("row_count", [8, 10])
+def test_update_sessions_uses_larger_id_pages_with_bounded_payload_chunks(row_count):
+    rows = [
+        dict(landing_row(JOB_ID, "s1", step, step), id=f"r-{step:02d}")
+        for step in range(1, row_count + 1)
+    ]
+    client = FakeClient(landing_rows=rows)
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    result = service.update_sessions(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+        landing_page_size=2,
+        landing_id_page_size=4,
+    )
+
+    assert result.sessions_updated == 1
+    computed = store.session_writes[0][0]
+    assert computed["total_tokens"] == sum(range(1, row_count + 1))
+    assert computed["total_steps"] == row_count
+
+    id_queries = [query for query in client.queries if query["columns"] == ["id"]]
+    payload_queries = [query for query in client.queries if query["columns"] != ["id"]]
+    assert len(id_queries) == 3
+    assert len(payload_queries) == (row_count + 1) // 2
+    assert all(query["limit"] == 4 for query in id_queries)
+    assert all(query["limit"] == 2 for query in payload_queries)
+    assert all(query["order_by"] == "id" for query in id_queries)
+    assert all(query["order_by"] is None for query in payload_queries)
+    assert "id >" not in id_queries[0]["filter_query"]
+    assert "id > 'r-04'" in id_queries[1]["filter_query"]
+    assert "id > 'r-08'" in id_queries[2]["filter_query"]
+
+    expected_ids = [f"r-{step:02d}" for step in range(1, row_count + 1)]
+    for offset, query in zip(range(0, row_count, 2), payload_queries):
+        expected = ", ".join(f"'{row_id}'" for row_id in expected_ids[offset : offset + 2])
+        assert f"id IN ({expected})" in query["filter_query"]
+    assert client.queries[0]["checkout_latest"] is True
+    assert all(query["checkout_latest"] is False for query in client.queries[1:])
+
+
 def test_update_sessions_does_not_write_partial_results_when_later_page_fails():
     rows = [
         landing_row(JOB_ID, "s1", 1, 10),
@@ -277,9 +320,39 @@ def test_update_sessions_does_not_write_partial_results_when_later_page_fails():
     service = TrajectoryStatsService(client, store)
 
     with pytest.raises(RuntimeError, match="landing unavailable"):
-        service.update_sessions([(JOB_ID, "s1")], landing_page_size=1)
+        service.update_sessions(
+            [(JOB_ID, "s1")],
+            landing_page_size=1,
+            landing_id_page_size=1,
+        )
 
     assert len(client.queries) == 3
+    assert store.session_writes == []
+    assert store.category_writes == []
+    assert store.category_deletes == []
+
+
+def test_update_sessions_does_not_write_when_inner_payload_chunk_fails():
+    rows = [
+        dict(landing_row(JOB_ID, "s1", step, step), id=f"r-{step:02d}")
+        for step in range(1, 5)
+    ]
+    client = FakeClient(landing_rows=rows, fail_on_landing_query=3)
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    with pytest.raises(RuntimeError, match="landing unavailable"):
+        service.update_sessions(
+            [(JOB_ID, "s1")],
+            landing_page_size=2,
+            landing_id_page_size=4,
+        )
+
+    assert [query["columns"] == ["id"] for query in client.queries] == [
+        True,
+        False,
+        False,
+    ]
     assert store.session_writes == []
     assert store.category_writes == []
     assert store.category_deletes == []
@@ -414,3 +487,12 @@ def test_empty_update_and_nonproduction_writes_fail_closed():
 
     with pytest.raises(ValueError, match="production profile"):
         TrajectoryStatsService(FakeClient(profile="test"), FakeStore())
+
+
+@pytest.mark.parametrize("keyword", ["landing_page_size", "landing_id_page_size"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_update_sessions_rejects_nonpositive_page_sizes(keyword, value):
+    service = TrajectoryStatsService(FakeClient(), FakeStore())
+
+    with pytest.raises(ValueError, match=f"{keyword} must be positive"):
+        service.update_sessions([], **{keyword: value})
