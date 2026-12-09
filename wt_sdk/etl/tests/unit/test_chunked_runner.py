@@ -28,6 +28,7 @@ from wt_sdk.etl.tests.unit.test_pipeline import _row
 
 LANDING = load_pipeline("landing_enrichment_pipeline")
 SERVING = load_pipeline("landing_to_serving_pipeline")
+CATEGORY_KEY = ("cybergym", "claudecode", "glm-5.3", "挖掘", "level1")
 
 
 def _table_config(profile="test"):
@@ -50,7 +51,8 @@ def backend(monkeypatch):
         reward_errors=[],
         delivered_sessions=None,
         stats_discover_calls=[],
-        category_rebuild_calls=[],
+        category_key_reads=[],
+        category_update_calls=[],
         category_errors=[],
         events=[],
         clients=[],
@@ -141,18 +143,25 @@ def backend(monkeypatch):
                 for key in state.sessions.get(SERVING.name, set())
             )
 
-    def rebuild_categories(store):
-        assert isinstance(store, FakeStatsStore)
-        state.category_rebuild_calls.append(store.db_uri)
-        if state.category_errors:
-            raise state.category_errors.pop(0)
-        return SimpleNamespace(categories_upserted=4, categories_deleted=1)
+        def category_keys_for_sessions(self, session_keys):
+            keys = list(session_keys)
+            state.category_key_reads.append(keys)
+            return {CATEGORY_KEY} if keys else set()
+
+        def update_categories(self, category_keys):
+            keys = sorted(set(category_keys))
+            state.category_update_calls.append(keys)
+            if state.category_errors:
+                raise state.category_errors.pop(0)
+            return SimpleNamespace(categories_upserted=4, categories_deleted=1)
+
+        def rebuild_all_categories(self):
+            pytest.fail("normal ETL must not rebuild every category")
 
     monkeypatch.setattr(chunked, "WTGatewayClient", FakeClient)
     monkeypatch.setattr(chunked, "ETLEngine", FakeEngine)
     monkeypatch.setattr(chunked, "TrajectoryStatsStore", FakeStatsStore)
     monkeypatch.setattr(chunked, "TrajectoryStatsService", FakeStatsService)
-    monkeypatch.setattr(chunked, "rebuild_category_table", rebuild_categories)
     return state
 
 
@@ -757,7 +766,11 @@ def test_serving_chunks_finish_before_session_and_category_stats(
     assert stats_argv[2] == "wt_sdk.etl.cli.session_stats_worker"
     assert _session_ids(stats_argv) == ["s1"]
     assert backend.stats_discover_calls == [["job-a"]]
-    assert len(backend.category_rebuild_calls) == 1
+    assert backend.category_update_calls == [[CATEGORY_KEY]]
+    assert backend.category_key_reads == [
+        [("job-a", "s1")],
+        [("job-a", "s1")],
+    ]
     assert outputs[0]["trajectory_stats"] == {
         "sessions_updated": 1,
         "categories_upserted": 4,
@@ -818,11 +831,11 @@ def test_session_stats_failure_resumes_without_replaying_serving(
         "wt_sdk.etl.cli.session_stats_worker",
     ]
     assert backend.stats_discover_calls == [["job-a"]]
-    assert len(backend.category_rebuild_calls) == 1
+    assert len(backend.category_update_calls) == 1
     assert second[0]["trajectory_stats"]["sessions_updated"] == 1
 
 
-def test_category_failure_retries_only_category_rebuild(tmp_path, backend, popen):
+def test_category_failure_retries_only_affected_category_update(tmp_path, backend, popen):
     backend.sessions[SERVING.name] = {SessionKey("job-a", "s1")}
     backend.category_errors.append(RuntimeError("category unavailable"))
 
@@ -847,7 +860,7 @@ def test_category_failure_retries_only_category_rebuild(tmp_path, backend, popen
     assert second_exit == 0
     assert len(popen.calls) == 2
     assert backend.stats_discover_calls == [["job-a"]]
-    assert len(backend.category_rebuild_calls) == 2
+    assert len(backend.category_update_calls) == 2
     assert second[0]["trajectory_stats"] == {
         "sessions_updated": 1,
         "categories_upserted": 4,

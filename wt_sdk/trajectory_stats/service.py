@@ -121,6 +121,58 @@ class TrajectoryStatsService:
         self.store.upsert_session_rows(computed_rows)
         return len(computed_rows)
 
+    def category_keys_for_sessions(
+        self,
+        session_keys: Iterable[SessionIdentity],
+    ) -> set[CategoryKey]:
+        """Return valid category keys currently assigned to the selected sessions."""
+        keys = sorted({_session_identity(key) for key in session_keys})
+        if not keys:
+            return set()
+        return {
+            category
+            for row in self.store.list_session_rows_for_sessions(keys)
+            if (category := _valid_category_key(row)) is not None
+        }
+
+    def update_categories(
+        self,
+        category_keys: Iterable[CategoryKey],
+        *,
+        updated_at_ms: Optional[int] = None,
+    ) -> TrajectoryStatsUpdate:
+        """Recompute only affected categories from all jobs belonging to each key."""
+        affected_categories = {_category_identity(key) for key in category_keys}
+        if not affected_categories:
+            return TrajectoryStatsUpdate()
+        aggregates = aggregate_category_metrics(
+            self.store.list_session_rows_for_categories(affected_categories),
+            updated_at_ms=sdk_time.now_ms() if updated_at_ms is None else updated_at_ms,
+        )
+        category_rows = [
+            row
+            for row in aggregates
+            if tuple(row[column] for column in CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS)
+            in affected_categories
+        ]
+        written_categories = {
+            tuple(row[column] for column in CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS)
+            for row in category_rows
+        }
+        deleted_categories = affected_categories - written_categories
+        categories_upserted = (
+            self.store.upsert_category_rows(category_rows) if category_rows else 0
+        )
+        categories_deleted = (
+            self.store.delete_category_rows(deleted_categories)
+            if deleted_categories
+            else 0
+        )
+        return TrajectoryStatsUpdate(
+            categories_upserted=categories_upserted,
+            categories_deleted=categories_deleted,
+        )
+
     def update_sessions(
         self,
         session_keys: Iterable[SessionIdentity],
@@ -138,56 +190,28 @@ class TrajectoryStatsService:
         if not keys:
             return TrajectoryStatsUpdate()
         timestamp = sdk_time.now_ms() if updated_at_ms is None else updated_at_ms
-        existing_rows = self.store.list_session_rows()
-        sessions_by_key = {
-            (row["job_id"], row["session_id"]): row for row in existing_rows
-        }
+        affected_categories = self.category_keys_for_sessions(keys)
         computed_rows = self._compute_session_rows(
             keys,
             updated_at_ms=timestamp,
             landing_page_size=landing_page_size,
             landing_id_page_size=landing_id_page_size,
         )
-        # Only old/new categories for changed sessions can be affected.
-        changed_keys = set(keys)
-        affected_categories = {
+        affected_categories.update(
             category
-            for row in [*existing_rows, *computed_rows]
-            if (row.get("job_id"), row.get("session_id")) in changed_keys
-            and (category := _valid_category_key(row)) is not None
-        }
+            for row in computed_rows
+            if (category := _valid_category_key(row)) is not None
+        )
 
         self.store.upsert_session_rows(computed_rows)
-        for row in computed_rows:
-            sessions_by_key[(row["job_id"], row["session_id"])] = row
-        aggregates = aggregate_category_metrics(
-            sessions_by_key.values(),
+        category_result = self.update_categories(
+            affected_categories,
             updated_at_ms=timestamp,
-        )
-        category_rows = [
-            row
-            for row in aggregates
-            if tuple(row[column] for column in CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS)
-            in affected_categories
-        ]
-        written_categories = {
-            tuple(row[column] for column in CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS)
-            for row in category_rows
-        }
-        deleted_categories = affected_categories - written_categories
-
-        categories_upserted = (
-            self.store.upsert_category_rows(category_rows) if category_rows else 0
-        )
-        categories_deleted = (
-            self.store.delete_category_rows(deleted_categories)
-            if deleted_categories
-            else 0
         )
         return TrajectoryStatsUpdate(
             sessions_updated=len(computed_rows),
-            categories_upserted=categories_upserted,
-            categories_deleted=categories_deleted,
+            categories_upserted=category_result.categories_upserted,
+            categories_deleted=category_result.categories_deleted,
         )
 
     def rebuild_all_categories(
@@ -364,6 +388,18 @@ def _required_string(name: str, value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} is required")
     return value.strip()
+
+
+def _category_identity(value) -> CategoryKey:
+    try:
+        key = tuple(value)
+    except TypeError as exc:
+        raise ValueError("category key must contain five dimensions") from exc
+    if len(key) != len(CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS):
+        raise ValueError("category key must contain five dimensions")
+    if not all(isinstance(item, str) for item in key):
+        raise ValueError("category key dimensions must be strings")
+    return key
 
 
 def _valid_category_key(row) -> Optional[CategoryKey]:

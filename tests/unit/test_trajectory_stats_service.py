@@ -138,10 +138,31 @@ class FakeStore:
         self.category_writes = []
         self.category_deletes = []
         self.session_reads = 0
+        self.session_scoped_reads = []
+        self.category_scoped_reads = []
 
     def list_session_rows(self):
         self.session_reads += 1
         return list(self.session_rows)
+
+    def list_session_rows_for_sessions(self, keys):
+        selected = set(keys)
+        self.session_scoped_reads.append(selected)
+        return [
+            row
+            for row in self.session_rows
+            if (row.get("job_id"), row.get("session_id")) in selected
+        ]
+
+    def list_session_rows_for_categories(self, keys):
+        selected = set(keys)
+        self.category_scoped_reads.append(selected)
+        return [
+            row
+            for row in self.session_rows
+            if tuple(row.get(column) for column in CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS)
+            in selected
+        ]
 
     def list_category_rows(self):
         return list(self.category_rows)
@@ -149,6 +170,13 @@ class FakeStore:
     def upsert_session_rows(self, rows):
         materialized = list(rows)
         self.session_writes.append(materialized)
+        by_key = {
+            (row["job_id"], row["session_id"]): row for row in self.session_rows
+        }
+        by_key.update(
+            {(row["job_id"], row["session_id"]): row for row in materialized}
+        )
+        self.session_rows = list(by_key.values())
         return len(materialized)
 
     def upsert_category_rows(self, rows):
@@ -207,6 +235,43 @@ def test_update_sessions_combines_split_shards_and_recomputes_whole_category():
     assert category["total_tokens_mean"] == 20.0
     assert category["total_tokens_median"] == 20.0
     assert category["total_steps_max"] == 2
+
+
+def test_update_sessions_recomputes_only_affected_category_across_all_jobs():
+    same_category_job = f"{JOB_ID}#002"
+    unrelated_job = JOB_ID.replace("cybergym", "other")
+    same_category = stored_session(same_category_job, "other", 30)
+    unrelated = stored_session(unrelated_job, "unrelated", 1000)
+    store = FakeStore(
+        session_rows=[same_category, unrelated],
+        category_rows=[
+            {
+                "dataset": "stale",
+                "harness": "stale",
+                "model": "stale",
+                "task_type": "stale",
+                "level": "",
+            }
+        ],
+    )
+    client = FakeClient(landing_rows=[landing_row(JOB_ID, "s1", 1, 10)])
+    service = TrajectoryStatsService(client, store)
+
+    result = service.update_sessions(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+    )
+
+    expected_key = ("cybergym", "claudecode", "glm-5.3", "挖掘", "level1")
+    assert store.session_reads == 0
+    assert store.session_scoped_reads == [{(JOB_ID, "s1")}]
+    assert store.category_scoped_reads == [{expected_key}]
+    assert result.categories_upserted == 1
+    assert result.categories_deleted == 0
+    category = store.category_writes[0][0]
+    assert category["delivered_session_count"] == 2
+    assert category["total_tokens_mean"] == 20.0
+    assert store.category_deletes == []
 
 
 def test_update_session_metrics_does_not_read_or_update_categories():

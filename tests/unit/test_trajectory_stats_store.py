@@ -190,6 +190,37 @@ def test_job_scoped_session_read_and_delete_use_exact_escaped_job_id(monkeypatch
     )
 
 
+def test_selected_session_reads_use_exact_ids_and_job_buckets(monkeypatch):
+    store, session, _ = make_store(monkeypatch)
+
+    store.list_session_rows_for_sessions(
+        [("job'o", "s2"), ("job'o", "s1"), ("job-b", "s3")]
+    )
+
+    assert [call["query"] for call in session.filter_calls] == [
+        "job_id = 'job''o' AND session_id IN ('s1', 's2')",
+        "job_id = 'job-b' AND session_id IN ('s3')",
+    ]
+    assert [call["partitions"] for call in session.filter_calls] == [
+        [stable_hash("job'o") % 128],
+        [stable_hash("job-b") % 128],
+    ]
+
+
+def test_category_scoped_read_filters_exact_escaped_keys(monkeypatch):
+    store, session, _ = make_store(monkeypatch)
+    key = ("cybergym", "claudecode", "model'o", "挖掘", "level1")
+
+    store.list_session_rows_for_categories([key])
+
+    assert len(session.filter_calls) == 1
+    call = session.filter_calls[0]
+    assert "model = 'model''o'" in call["query"]
+    assert call["query"].startswith("(dataset = 'cybergym'")
+    assert call["partitions"] is None
+    assert call["checkout_latest"] is True
+
+
 def test_job_scoped_session_read_treats_unmaterialized_bucket_as_empty(monkeypatch):
     store, session, _ = make_store(monkeypatch)
     session.filter_error = ValueError("partition 42 does not exist")

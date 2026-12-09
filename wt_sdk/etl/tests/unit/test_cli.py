@@ -941,6 +941,7 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
 
 def test_trajectory_stats_update_separates_session_and_category_phases(monkeypatch):
     events = []
+    category = ("cybergym", "claudecode", "glm-5.3", "挖掘", "level1")
 
     class FakeStore:
         def __enter__(self):
@@ -953,16 +954,24 @@ def test_trajectory_stats_update_separates_session_and_category_phases(monkeypat
         def __init__(self, client, store):
             assert isinstance(store, FakeStore)
 
+        def category_keys_for_sessions(self, session_keys):
+            keys = list(session_keys)
+            events.append(("read-categories", keys))
+            return {category}
+
         def update_session_metrics(self, session_keys):
             events.append(("sessions", list(session_keys)))
             return 1
 
-        def rebuild_all_categories(self):
-            events.append(("categories",))
+        def update_categories(self, category_keys):
+            events.append(("categories", sorted(category_keys)))
             return SimpleNamespace(categories_upserted=3, categories_deleted=2)
 
         def update_sessions(self, session_keys):
             raise AssertionError("ETL must not update categories inside session chunks")
+
+        def rebuild_all_categories(self):
+            raise AssertionError("normal ETL must not rebuild every category")
 
     monkeypatch.setattr(run_module, "TrajectoryStatsStore", FakeStore)
     monkeypatch.setattr(run_module, "TrajectoryStatsService", FakeService)
@@ -973,8 +982,10 @@ def test_trajectory_stats_update_separates_session_and_category_phases(monkeypat
     )
 
     assert events == [
+        ("read-categories", [("job-a", "s1")]),
         ("sessions", [("job-a", "s1")]),
-        ("categories",),
+        ("read-categories", [("job-a", "s1")]),
+        ("categories", [category]),
     ]
     assert result == {
         "sessions_updated": 1,

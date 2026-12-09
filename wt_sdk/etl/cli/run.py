@@ -197,13 +197,15 @@ def _stage_log(stage: str, message: str) -> None:
 
 def _run_trajectory_stats_update(client, session_keys: set[SessionKey]) -> dict:
     """Update production statistics after serving rows have been published."""
+    keys = sorted(session_keys)
     with TrajectoryStatsStore() as store:
         service = TrajectoryStatsService(client, store)
-        sessions_updated = service.update_session_metrics(
-            (key.job_id, key.session_id) for key in sorted(session_keys)
-        )
-        _stage_log("P2-CATEGORY-STATS", "rebuilding category trajectory statistics")
-        category_result = service.rebuild_all_categories()
+        session_identities = [(key.job_id, key.session_id) for key in keys]
+        affected_categories = service.category_keys_for_sessions(session_identities)
+        sessions_updated = service.update_session_metrics(session_identities)
+        affected_categories.update(service.category_keys_for_sessions(session_identities))
+        _stage_log("P2-CATEGORY-STATS", "recomputing affected category trajectory statistics")
+        category_result = service.update_categories(affected_categories)
     return {
         "sessions_updated": sessions_updated,
         "categories_upserted": category_result.categories_upserted,

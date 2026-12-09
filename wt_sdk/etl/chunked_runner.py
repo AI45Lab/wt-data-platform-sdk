@@ -24,7 +24,7 @@ from wt_sdk import GatewayConfig, TableConfig, WTGatewayClient
 from wt_sdk.etl import ETLEngine, ETLRunFailed, PipelineDefinition, PipelineMode, RunSummary
 from wt_sdk.etl.policy import TrainabilityPolicy
 from wt_sdk.etl.rss import RSSMonitor
-from wt_sdk.trajectory_stats.service import TrajectoryStatsService, rebuild_category_table
+from wt_sdk.trajectory_stats.service import TrajectoryStatsService
 from wt_sdk.trajectory_stats.store import TrajectoryStatsStore
 
 try:
@@ -223,6 +223,7 @@ def _new_trajectory_stats_state() -> dict:
         "status": "PENDING",
         "error": None,
         "chunks": [],
+        "previous_categories": [],
         "category_counts": None,
     }
 
@@ -1380,7 +1381,18 @@ def _run_trajectory_stats_phase(
                 chunk_size=plan["chunk_size"],
                 next_sequence=1,
             )
+            previous_categories = set()
+            for chunk in chunks:
+                previous_categories.update(
+                    service.category_keys_for_sessions(
+                        (chunk["job_id"], session_id)
+                        for session_id in chunk["session_ids"]
+                    )
+                )
             stats["chunks"] = chunks
+            stats["previous_categories"] = [
+                list(key) for key in sorted(previous_categories)
+            ]
             stats["initialized"] = True
             stats["category_counts"] = None
         except Exception as exc:
@@ -1449,23 +1461,43 @@ def _run_trajectory_stats_phase(
             return
 
     if stats.get("category_counts") is None:
-        _stage_log("P2-CATEGORY-STATS", "rebuilding category trajectory statistics")
+        _stage_log(
+            "P2-CATEGORY-STATS",
+            "recomputing affected category trajectory statistics",
+        )
+        client = None
         store = None
         try:
+            client = WTGatewayClient(GatewayConfig(tables=table_config))
             store = TrajectoryStatsStore(db_uri=table_config.serving_db_uri)
-            result = rebuild_category_table(store)
+            service = TrajectoryStatsService(client, store)
+            affected_categories = {
+                tuple(key) for key in stats.get("previous_categories", [])
+            }
+            for chunk in stats["chunks"]:
+                affected_categories.update(
+                    service.category_keys_for_sessions(
+                        (chunk["job_id"], session_id)
+                        for session_id in chunk["session_ids"]
+                    )
+                )
+            result = service.update_categories(affected_categories)
             stats["category_counts"] = {
                 "categories_upserted": result.categories_upserted,
                 "categories_deleted": result.categories_deleted,
             }
         except Exception as exc:
             stats["status"] = "FAILED"
-            stats["error"] = f"failed to rebuild category trajectory statistics: {exc}"
+            stats["error"] = f"failed to update affected category trajectory statistics: {exc}"
             _atomic_write_json(state_path, state)
             return
         finally:
-            if store is not None:
-                store.close()
+            try:
+                if store is not None:
+                    store.close()
+            finally:
+                if client is not None:
+                    client.close()
     stats["status"] = "SUCCEEDED"
     stats["error"] = None
     _atomic_write_json(state_path, state)

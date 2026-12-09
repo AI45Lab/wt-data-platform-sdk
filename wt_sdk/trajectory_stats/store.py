@@ -109,6 +109,86 @@ class TrajectoryStatsStore:
             raise
         return _frame_records(frame)
 
+    def list_session_rows_for_sessions(
+        self,
+        session_keys: Iterable[tuple[str, str]],
+    ) -> list[dict[str, object]]:
+        """Read only selected session rows, pruned by each job's HASH bucket."""
+        sessions_by_job: dict[str, set[str]] = {}
+        for value in session_keys:
+            try:
+                job_id, session_id = value
+            except (TypeError, ValueError) as exc:
+                raise ValueError("session identity must be a (job_id, session_id) pair") from exc
+            job_id = _required_job_id(job_id)
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError("session_id must be a non-empty string")
+            sessions_by_job.setdefault(job_id, set()).add(session_id.strip())
+        if not sessions_by_job:
+            return []
+        self._verify_table(
+            self.session_table,
+            SESSION_TRAJECTORY_METRICS_SCHEMA,
+            partition_column=SESSION_TRAJECTORY_METRICS_PARTITION_COLUMN,
+            partition_type=SESSION_TRAJECTORY_METRICS_PARTITION_TYPE,
+            partitions=SESSION_TRAJECTORY_METRICS_PARTITIONS,
+        )
+        records = []
+        for job_id, session_ids in sorted(sessions_by_job.items()):
+            session_literals = ", ".join(
+                f"'{_escape_sql(session_id)}'" for session_id in sorted(session_ids)
+            )
+            query = (
+                f"job_id = '{_escape_sql(job_id)}' "
+                f"AND session_id IN ({session_literals})"
+            )
+            bucket = stable_hash(job_id) % SESSION_TRAJECTORY_METRICS_PARTITIONS
+            try:
+                frame = self.session.filter(
+                    self.session_table,
+                    query=query,
+                    limit=None,
+                    checkout_latest=True,
+                    partitions=[bucket],
+                )
+            except ValueError as exc:
+                message = str(exc).lower()
+                if "partition" in message and "does not exist" in message:
+                    continue
+                raise
+            records.extend(_frame_records(frame))
+        return records
+
+    def list_session_rows_for_categories(
+        self,
+        category_keys: Iterable[CategoryKey],
+    ) -> list[dict[str, object]]:
+        """Read sessions for affected categories across every job."""
+        keys = sorted({_category_key(key) for key in category_keys})
+        if not keys:
+            return []
+        self._verify_table(
+            self.session_table,
+            SESSION_TRAJECTORY_METRICS_SCHEMA,
+            partition_column=SESSION_TRAJECTORY_METRICS_PARTITION_COLUMN,
+            partition_type=SESSION_TRAJECTORY_METRICS_PARTITION_TYPE,
+            partitions=SESSION_TRAJECTORY_METRICS_PARTITIONS,
+        )
+        predicates = [
+            "(" + " AND ".join(
+                f"{column} = '{_escape_sql(value)}'"
+                for column, value in zip(CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS, key)
+            ) + ")"
+            for key in keys
+        ]
+        frame = self.session.filter(
+            self.session_table,
+            query=" OR ".join(predicates),
+            limit=None,
+            checkout_latest=True,
+        )
+        return _frame_records(frame)
+
     def delete_session_rows_for_job(self, job_id: str) -> None:
         """Delete only rows whose job_id exactly equals the supplied value."""
         job_id = _required_job_id(job_id)
