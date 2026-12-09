@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Iterable
 from uuid import uuid4
@@ -23,6 +24,8 @@ from wt_sdk import GatewayConfig, TableConfig, WTGatewayClient
 from wt_sdk.etl import ETLEngine, ETLRunFailed, PipelineDefinition, PipelineMode, RunSummary
 from wt_sdk.etl.policy import TrainabilityPolicy
 from wt_sdk.etl.rss import RSSMonitor
+from wt_sdk.trajectory_stats.service import TrajectoryStatsService, rebuild_category_table
+from wt_sdk.trajectory_stats.store import TrajectoryStatsStore
 
 try:
     import fcntl
@@ -46,11 +49,6 @@ _COUNT_FIELDS = (
     "serving_rows_upserted",
 )
 _PHASE_FIELDS = ("discovery", "load", "transform", "sink")
-_TRAJECTORY_COUNT_FIELDS = (
-    "sessions_updated",
-    "categories_upserted",
-    "categories_deleted",
-)
 
 
 class ChunkedRunnerError(RuntimeError):
@@ -219,6 +217,16 @@ def _chunk_sessions(
     return chunks, sequence
 
 
+def _new_trajectory_stats_state() -> dict:
+    return {
+        "initialized": False,
+        "status": "PENDING",
+        "error": None,
+        "chunks": [],
+        "category_counts": None,
+    }
+
+
 def _new_plan(identity: dict, plan_id: str, chunk_size: int) -> dict:
     return {
         "plan_id": plan_id,
@@ -233,6 +241,7 @@ def _new_plan(identity: dict, plan_id: str, chunk_size: int) -> dict:
         "next_chunk_sequence": 1,
         "status": "PENDING",
         "finalization": {"status": "PENDING", "error": None, "counts": None},
+        "trajectory_stats": _new_trajectory_stats_state(),
     }
 
 
@@ -337,6 +346,61 @@ def _read_chunk_report(
         return None, path, str(exc)
 
 
+def _read_session_stats_report(
+    report_dir: Path,
+    *,
+    chunk: dict,
+    expected_status: str | None = None,
+) -> tuple[dict | None, Path | None, str | None]:
+    paths = _report_files(report_dir)
+    if not paths:
+        return None, None, "stats child produced no JSON report"
+    path = paths[-1]
+    if len(paths) != 1:
+        return None, path, f"stats child produced {len(paths)} JSON reports instead of one"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("stats report is not a JSON object")
+        if payload.get("kind") != "session_trajectory_stats":
+            raise ValueError("report kind must be session_trajectory_stats")
+        status = payload.get("status")
+        if status not in {"SUCCEEDED", "FAILED"}:
+            raise ValueError(f"invalid stats report status: {status!r}")
+        if expected_status is not None and status != expected_status:
+            raise ValueError(f"stats report status must be {expected_status}")
+        if payload.get("job_id") != chunk["job_id"]:
+            raise ValueError("stats report job_id does not match its chunk")
+        if payload.get("session_ids") != chunk["session_ids"]:
+            raise ValueError("stats report sessions do not match their chunk")
+        sessions_updated = payload.get("sessions_updated")
+        if (
+            not isinstance(sessions_updated, int)
+            or isinstance(sessions_updated, bool)
+            or sessions_updated < 0
+        ):
+            raise ValueError("stats report sessions_updated must be non-negative")
+        if status == "SUCCEEDED" and sessions_updated != len(chunk["session_ids"]):
+            raise ValueError("successful stats report does not cover every chunk session")
+        return payload, path, None
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        return None, path, str(exc)
+
+
+def _read_stored_session_stats_report(chunk: dict) -> dict:
+    path_value = chunk.get("report_path")
+    if not path_value:
+        raise ValueError("succeeded stats chunk has no report path")
+    payload, _path, error = _read_session_stats_report(
+        Path(path_value).parent,
+        chunk=chunk,
+        expected_status="SUCCEEDED",
+    )
+    if error is not None:
+        raise ValueError(error)
+    return payload
+
+
 def _read_stored_chunk_report(
     chunk: dict,
     *,
@@ -375,6 +439,29 @@ def _read_successful_report(
 def _invalidate_serving_finalization(plan: dict, pipeline: PipelineDefinition) -> None:
     if pipeline.mode is PipelineMode.SERVING and not plan["identity"]["dry_run"]:
         plan["finalization"] = {"status": "PENDING", "error": None, "counts": None}
+        plan["trajectory_stats"] = _new_trajectory_stats_state()
+
+
+def _prepare_existing_trajectory_stats(plan: dict) -> None:
+    stats = plan.setdefault("trajectory_stats", _new_trajectory_stats_state())
+    for chunk in stats.get("chunks", []):
+        if chunk.get("status") == "RUNNING":
+            if _pid_alive(chunk.get("child_pid")):
+                raise ChunkedRunnerError(
+                    f"session stats chunk {chunk['chunk_id']} still has a live child "
+                    f"process (pid {chunk['child_pid']})"
+                )
+            chunk["status"] = "PENDING"
+            chunk["error"] = "previous parent exited before committing stats progress"
+            chunk["child_pid"] = None
+        if chunk.get("status") == "SUCCEEDED":
+            try:
+                _read_stored_session_stats_report(chunk)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                chunk["status"] = "PENDING"
+                chunk["error"] = f"previous stats success report is no longer valid: {exc}"
+                stats["status"] = "PENDING"
+                stats["category_counts"] = None
 
 
 def _prepare_existing_plan(
@@ -405,6 +492,7 @@ def _prepare_existing_plan(
                 chunk["status"] = "PENDING"
                 chunk["error"] = f"previous success report is no longer valid: {exc}"
 
+    _prepare_existing_trajectory_stats(plan)
     if plan.get("chunk_size") == chunk_size:
         if any(chunk.get("status") != "SUCCEEDED" for chunk in plan["chunks"]):
             _invalidate_serving_finalization(plan, pipeline)
@@ -447,7 +535,7 @@ def _child_argv(
     argv = [
         sys.executable,
         "-m",
-        "wt_sdk.etl.cli.run",
+        "wt_sdk.etl.cli.chunk_worker",
         "--pipeline",
         pipeline.name,
         "--profile",
@@ -471,8 +559,35 @@ def _child_argv(
         argv.append("--dry-run")
     if confirm_production:
         argv.append("--confirm-production")
-    if pipeline.mode is PipelineMode.SERVING:
-        argv.append("--skip-serving-reward-count")
+    return argv
+
+
+def _session_stats_child_argv(
+    chunk: dict,
+    *,
+    table_config: TableConfig,
+    confirm_production: bool,
+    attempt_report_dir: Path,
+) -> list[str]:
+    argv = [
+        sys.executable,
+        "-m",
+        "wt_sdk.etl.cli.session_stats_worker",
+        "--profile",
+        table_config.profile,
+        "--landing-table",
+        table_config.landing_table,
+        "--serving-table",
+        table_config.serving_table,
+        "--job-id",
+        chunk["job_id"],
+        "--session-id",
+        *chunk["session_ids"],
+        "--report-dir",
+        str(attempt_report_dir),
+    ]
+    if confirm_production:
+        argv.append("--confirm-production")
     return argv
 
 
@@ -503,10 +618,12 @@ def _next_attempt_dir(
     report_dir: Path,
     pipeline: PipelineDefinition,
     chunk: dict,
+    *,
+    namespace: str = "chunks",
 ) -> tuple[Path, int]:
     chunk_dir = (
         report_dir
-        / "chunks"
+        / namespace
         / _safe_filename_component(f"{pipeline.name}__v{pipeline.version}")
         / chunk["chunk_id"]
     )
@@ -523,11 +640,13 @@ def _next_attempt_dir(
     return attempt_dir, attempt
 
 
-def _stream_child_output(process, child_log) -> None:
+def _stream_child_output(process, child_log, stage_name: str | None = None) -> None:
     if process.stdout is None:
         return
     try:
         for line in iter(process.stdout.readline, ""):
+            if stage_name and line.strip():
+                line = f"[{stage_name}] {line}"
             child_log.write(line)
             child_log.flush()
             sys.stdout.write(line)
@@ -578,21 +697,42 @@ def _execute_chunk(
     state: dict,
     state_path: Path,
     control: _RunControl,
+    argv_factory=None,
+    report_reader=None,
+    attempt_namespace: str = "chunks",
+    stage_name: str | None = None,
 ) -> bool:
-    attempt_dir, attempt = _next_attempt_dir(report_dir, pipeline, chunk)
+    attempt_dir, attempt = _next_attempt_dir(
+        report_dir,
+        pipeline,
+        chunk,
+        namespace=attempt_namespace,
+    )
     attempt_report_dir = attempt_dir / "reports"
     child_log_path = attempt_dir / "child.log"
     rss_samples_path = attempt_dir / "rss_samples.jsonl"
-    argv = _child_argv(
-        pipeline,
-        chunk,
-        table_config=table_config,
-        session_batch_size=session_batch_size,
-        sink_batch_size=sink_batch_size,
-        dry_run=dry_run,
-        confirm_production=confirm_production,
-        attempt_report_dir=attempt_report_dir,
-    )
+    if argv_factory is not None:
+        argv = argv_factory(attempt_report_dir=attempt_report_dir)
+    else:
+        argv = _child_argv(
+            pipeline,
+            chunk,
+            table_config=table_config,
+            session_batch_size=session_batch_size,
+            sink_batch_size=sink_batch_size,
+            dry_run=dry_run,
+            confirm_production=confirm_production,
+            attempt_report_dir=attempt_report_dir,
+        )
+    if report_reader is None:
+        report_reader = partial(
+            _read_chunk_report,
+            pipeline=pipeline,
+            chunk=chunk,
+            trainability_policy=trainability_policy,
+        )
+    if stage_name is None:
+        stage_name = "P2-SERVING" if pipeline.mode is PipelineMode.SERVING else "P1-LANDING"
     chunk.update(
         status="RUNNING",
         attempt=attempt,
@@ -646,7 +786,7 @@ def _execute_chunk(
             if process.stdout is not None:
                 output_thread = threading.Thread(
                     target=_stream_child_output,
-                    args=(process, child_log),
+                    args=(process, child_log, stage_name),
                     name=f"chunk-output-{process.pid}",
                     daemon=True,
                 )
@@ -677,12 +817,7 @@ def _execute_chunk(
     if post_kill_timeout:
         report, report_path, report_error = None, None, None
     else:
-        report, report_path, report_error = _read_chunk_report(
-            attempt_report_dir,
-            pipeline=pipeline,
-            chunk=chunk,
-            trainability_policy=trainability_policy,
-        )
+        report, report_path, report_error = report_reader(attempt_report_dir)
     chunk["return_code"] = return_code
     if not post_kill_timeout:
         chunk["ended_at_ms"] = sdk_time.now_ms()
@@ -811,8 +946,6 @@ def _aggregate_report(
     failed_sub_job_ids = set(discovery.get("failed_sub_job_ids") or [])
     dirty_sessions = set()
     failed_row_ids = set()
-    trajectory_stats = {field: 0 for field in _TRAJECTORY_COUNT_FIELDS}
-    has_trajectory_stats = False
     chunk_payloads = []
     for chunk in sorted(plan["chunks"], key=lambda item: (item["job_id"], item["chunk_id"])):
         chunk_payload = {
@@ -893,13 +1026,6 @@ def _aggregate_report(
         for item in report["dirty_sessions"]:
             if isinstance(item, dict):
                 dirty_sessions.add((str(item.get("job_id") or ""), str(item.get("session_id") or "")))
-        stats = report.get("trajectory_stats")
-        if isinstance(stats, dict):
-            has_trajectory_stats = True
-            for field in _TRAJECTORY_COUNT_FIELDS:
-                value = stats.get(field, 0)
-                if isinstance(value, int) and not isinstance(value, bool):
-                    trajectory_stats[field] += value
 
     discovery_error = plan.get("discovery_error")
     if discovery_error:
@@ -912,6 +1038,21 @@ def _aggregate_report(
                 stage_name="__final_report__",
                 error_type="FinalAggregationFailed",
                 message=str(finalization.get("error") or "final aggregation failed"),
+            )
+        )
+        payload["failed_rows"] += 1
+    trajectory_stats_state = plan.get("trajectory_stats") or {}
+    if (
+        _trajectory_stats_required(plan, pipeline)
+        and trajectory_stats_state.get("status") == "FAILED"
+    ):
+        payload["failures"].append(
+            _failure_payload(
+                stage_name="__trajectory_stats__",
+                error_type="TrajectoryStatsFailed",
+                message=str(
+                    trajectory_stats_state.get("error") or "trajectory stats failed"
+                ),
             )
         )
         payload["failed_rows"] += 1
@@ -929,8 +1070,7 @@ def _aggregate_report(
     if counts is not None:
         payload["serving_reward_positive_rows_by_job_id"] = counts
         payload["serving_reward_positive_rows"] = sum(counts.values())
-    if has_trajectory_stats:
-        payload["trajectory_stats"] = trajectory_stats
+    payload["trajectory_stats"] = _trajectory_stats_counts(plan, pipeline)
     if (
         plan.get("discovery_status") == "SUCCEEDED"
         and all(chunk.get("status") == "SUCCEEDED" for chunk in plan["chunks"])
@@ -982,9 +1122,15 @@ def _aggregate_report(
         and not payload["failures"]
     )
     final_ready = (
-        pipeline.mode is PipelineMode.LANDING
-        or plan["identity"]["dry_run"]
-        or finalization.get("status") == "SUCCEEDED"
+        (
+            pipeline.mode is PipelineMode.LANDING
+            or plan["identity"]["dry_run"]
+            or finalization.get("status") == "SUCCEEDED"
+        )
+        and (
+            not _trajectory_stats_required(plan, pipeline)
+            or trajectory_stats_state.get("status") == "SUCCEEDED"
+        )
     )
     if all_chunks_succeeded and final_ready and not control.stop_requested:
         payload["status"] = "SUCCEEDED"
@@ -1101,6 +1247,7 @@ def _discover_and_initialize_plan(
         chunk_size=chunk_size,
         status="PENDING",
         finalization={"status": "PENDING", "error": None, "counts": None},
+        trajectory_stats=_new_trajectory_stats_state(),
     )
     if pipeline.mode is PipelineMode.LANDING or plan["identity"]["dry_run"]:
         plan["finalization"]["status"] = "SUCCEEDED"
@@ -1154,6 +1301,176 @@ def _finalize_serving_reward_counts(
     _atomic_write_json(state_path, state)
 
 
+def _stage_log(stage: str, message: str) -> None:
+    sys.stdout.write(f"[{stage}] {message}\n")
+    sys.stdout.flush()
+
+
+def _trajectory_stats_required(plan: dict, pipeline: PipelineDefinition) -> bool:
+    return (
+        pipeline.mode is PipelineMode.SERVING
+        and not plan["identity"]["dry_run"]
+        and plan["identity"]["table_config"]["profile"] == "production"
+    )
+
+
+def _trajectory_stats_counts(plan: dict, pipeline: PipelineDefinition) -> dict | None:
+    if not _trajectory_stats_required(plan, pipeline):
+        return None
+    stats = plan.get("trajectory_stats") or {}
+    if not stats.get("initialized"):
+        return None
+    counts = {
+        "sessions_updated": sum(
+            len(chunk["session_ids"])
+            for chunk in stats.get("chunks", [])
+            if chunk.get("status") == "SUCCEEDED"
+        ),
+        "categories_upserted": 0,
+        "categories_deleted": 0,
+    }
+    category_counts = stats.get("category_counts")
+    if isinstance(category_counts, dict):
+        counts.update(category_counts)
+    return counts
+
+
+def _run_trajectory_stats_phase(
+    plan: dict,
+    *,
+    pipeline: PipelineDefinition,
+    table_config: TableConfig,
+    trainability_policy: TrainabilityPolicy,
+    session_batch_size: int,
+    sink_batch_size: int,
+    confirm_production: bool,
+    report_dir: Path,
+    rss_sample_interval_seconds: float,
+    state: dict,
+    state_path: Path,
+    control: _RunControl,
+) -> None:
+    stats = plan.setdefault("trajectory_stats", _new_trajectory_stats_state())
+    if stats.get("status") == "SUCCEEDED":
+        return
+    stats["status"] = "RUNNING"
+    stats["error"] = None
+    _stage_log(
+        "P2-SESSION-STATS",
+        "SERVING_DELIVERY_COMPLETED "
+        f"job_ids={plan['identity']['job_ids']} report_dir={report_dir}",
+    )
+    _atomic_write_json(state_path, state)
+
+    if not stats.get("initialized"):
+        client = WTGatewayClient(GatewayConfig(tables=table_config))
+        store = None
+        try:
+            store = TrajectoryStatsStore(db_uri=table_config.serving_db_uri)
+            service = TrajectoryStatsService(client, store)
+            delivered = set(
+                service.discover_delivered_sessions(plan["identity"]["job_ids"])
+            )
+            planned = {
+                (session["job_id"], session["session_id"])
+                for session in plan["sessions"]
+            }
+            chunks, _next_sequence = _chunk_sessions(
+                sorted(delivered & planned),
+                chunk_size=plan["chunk_size"],
+                next_sequence=1,
+            )
+            stats["chunks"] = chunks
+            stats["initialized"] = True
+            stats["category_counts"] = None
+        except Exception as exc:
+            stats["status"] = "FAILED"
+            stats["error"] = f"failed to discover delivered sessions for stats: {exc}"
+            _atomic_write_json(state_path, state)
+            return
+        finally:
+            try:
+                if store is not None:
+                    store.close()
+            finally:
+                client.close()
+        _atomic_write_json(state_path, state)
+
+    session_count = sum(len(chunk["session_ids"]) for chunk in stats["chunks"])
+    _stage_log(
+        "P2-SESSION-STATS",
+        f"SESSION_STATS_PLAN delivered_sessions={session_count} "
+        f"chunk_count={len(stats['chunks'])}",
+    )
+    if not stats["chunks"]:
+        stats["category_counts"] = {
+            "categories_upserted": 0,
+            "categories_deleted": 0,
+        }
+        stats["status"] = "SUCCEEDED"
+        _atomic_write_json(state_path, state)
+        return
+
+    for chunk in sorted(stats["chunks"], key=lambda item: (item["job_id"], item["chunk_id"])):
+        if control.stop_requested:
+            stats["status"] = "PENDING"
+            _atomic_write_json(state_path, state)
+            return
+        if chunk.get("status") == "SUCCEEDED":
+            continue
+        succeeded = _execute_chunk(
+            chunk,
+            pipeline=pipeline,
+            table_config=table_config,
+            trainability_policy=trainability_policy,
+            session_batch_size=session_batch_size,
+            sink_batch_size=sink_batch_size,
+            dry_run=False,
+            confirm_production=confirm_production,
+            report_dir=report_dir,
+            rss_sample_interval_seconds=rss_sample_interval_seconds,
+            state=state,
+            state_path=state_path,
+            control=control,
+            argv_factory=partial(
+                _session_stats_child_argv,
+                chunk,
+                table_config=table_config,
+                confirm_production=confirm_production,
+            ),
+            report_reader=partial(_read_session_stats_report, chunk=chunk),
+            attempt_namespace="session_stats_chunks",
+            stage_name="P2-SESSION-STATS",
+        )
+        if not succeeded:
+            stats["status"] = "FAILED"
+            stats["error"] = f"session stats chunk {chunk['chunk_id']} failed: {chunk.get('error')}"
+            _atomic_write_json(state_path, state)
+            return
+
+    if stats.get("category_counts") is None:
+        _stage_log("P2-CATEGORY-STATS", "rebuilding category trajectory statistics")
+        store = None
+        try:
+            store = TrajectoryStatsStore(db_uri=table_config.serving_db_uri)
+            result = rebuild_category_table(store)
+            stats["category_counts"] = {
+                "categories_upserted": result.categories_upserted,
+                "categories_deleted": result.categories_deleted,
+            }
+        except Exception as exc:
+            stats["status"] = "FAILED"
+            stats["error"] = f"failed to rebuild category trajectory statistics: {exc}"
+            _atomic_write_json(state_path, state)
+            return
+        finally:
+            if store is not None:
+                store.close()
+    stats["status"] = "SUCCEEDED"
+    stats["error"] = None
+    _atomic_write_json(state_path, state)
+
+
 def _run_pipeline(
     pipeline: PipelineDefinition,
     *,
@@ -1189,6 +1506,8 @@ def _run_pipeline(
         _atomic_write_json(state_path, state)
 
     plan["status"] = "RUNNING"
+    if pipeline.mode is PipelineMode.SERVING:
+        _stage_log("P2-SERVING", f"pipeline={pipeline.name} starting serving chunks")
     _atomic_write_json(state_path, state)
     if plan.get("discovery_status") != "SUCCEEDED" and not control.stop_requested:
         _discover_and_initialize_plan(
@@ -1249,6 +1568,27 @@ def _run_pipeline(
             state_path=state_path,
         )
 
+    if (
+        _trajectory_stats_required(plan, pipeline)
+        and all_chunks_succeeded
+        and not control.stop_requested
+        and plan["finalization"].get("status") == "SUCCEEDED"
+    ):
+        _run_trajectory_stats_phase(
+            plan,
+            pipeline=pipeline,
+            table_config=table_config,
+            trainability_policy=trainability_policy,
+            session_batch_size=session_batch_size,
+            sink_batch_size=sink_batch_size,
+            confirm_production=confirm_production,
+            report_dir=report_dir,
+            rss_sample_interval_seconds=rss_sample_interval_seconds,
+            state=state,
+            state_path=state_path,
+            control=control,
+        )
+
     payload = _aggregate_report(
         plan,
         pipeline=pipeline,
@@ -1262,6 +1602,11 @@ def _run_pipeline(
     plan["last_report_path"] = str(report_path.resolve())
     plan["last_pipeline_run_id"] = payload["pipeline_run_id"]
     _atomic_write_json(state_path, state)
+    if pipeline.mode is PipelineMode.SERVING and payload["status"] == "SUCCEEDED":
+        _stage_log(
+            "P2-DONE",
+            f"ETL_COMPLETED pipeline={pipeline.name} report_path={report_path}",
+        )
     return payload
 
 

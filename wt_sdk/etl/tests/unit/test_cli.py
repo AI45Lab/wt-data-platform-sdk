@@ -1,10 +1,14 @@
 import json
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import wt_sdk.etl.chunked_runner as chunked_runner
+import wt_sdk.etl.cli.chunk_worker as chunk_worker
 import wt_sdk.etl.cli.run as run_module
+import wt_sdk.etl.cli.session_stats_worker as session_stats_worker
 from wt_sdk.etl import (
     ETLRunFailed,
     PipelineMode,
@@ -935,6 +939,50 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
         assert payload["status"] == "SUCCEEDED"
 
 
+def test_trajectory_stats_update_separates_session_and_category_phases(monkeypatch):
+    events = []
+
+    class FakeStore:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    class FakeService:
+        def __init__(self, client, store):
+            assert isinstance(store, FakeStore)
+
+        def update_session_metrics(self, session_keys):
+            events.append(("sessions", list(session_keys)))
+            return 1
+
+        def rebuild_all_categories(self):
+            events.append(("categories",))
+            return SimpleNamespace(categories_upserted=3, categories_deleted=2)
+
+        def update_sessions(self, session_keys):
+            raise AssertionError("ETL must not update categories inside session chunks")
+
+    monkeypatch.setattr(run_module, "TrajectoryStatsStore", FakeStore)
+    monkeypatch.setattr(run_module, "TrajectoryStatsService", FakeService)
+
+    result = run_module._run_trajectory_stats_update(
+        object(),
+        {SessionKey("job-a", "s1")},
+    )
+
+    assert events == [
+        ("sessions", [("job-a", "s1")]),
+        ("categories",),
+    ]
+    assert result == {
+        "sessions_updated": 1,
+        "categories_upserted": 3,
+        "categories_deleted": 2,
+    }
+
+
 def test_parser_defaults_chunk_size_to_50():
     args = run_module.build_parser().parse_args(
         ["--pipeline", "landing_enrichment_pipeline"]
@@ -1073,8 +1121,13 @@ def test_chunk_worker_skips_reward_scan_and_never_reenters_parent(
             pytest.fail("chunk worker must skip the whole-job reward scan")
 
     monkeypatch.setenv("WT_SDK_PROFILE", "production")
-    monkeypatch.setattr(run_module, "WTGatewayClient", FakeClient)
-    monkeypatch.setattr(run_module, "ETLEngine", FakeEngine)
+    monkeypatch.setattr(chunk_worker, "WTGatewayClient", FakeClient)
+    monkeypatch.setattr(chunk_worker, "ETLEngine", FakeEngine)
+    monkeypatch.setattr(
+        run_module,
+        "_run_trajectory_stats_update",
+        lambda *args, **kwargs: pytest.fail("session chunk must not update trajectory stats"),
+    )
     monkeypatch.setattr(
         chunked_runner,
         "run_chunked_pipelines",
@@ -1084,18 +1137,116 @@ def test_chunk_worker_skips_reward_scan_and_never_reenters_parent(
         sys,
         "argv",
         [
-            "run.py",
+            "chunk_worker.py",
             "--pipeline",
             "landing_to_serving_pipeline",
             "--job-id",
             "job-a",
             "--session-id",
             "s1",
-            "--skip-serving-reward-count",
             "--confirm-production",
             "--report-dir",
             str(tmp_path),
         ],
     )
 
-    assert run_module.main() == 0
+    assert chunk_worker.main() == 0
+
+
+@pytest.mark.parametrize("stats_error", [None, RuntimeError("stats unavailable")])
+def test_session_stats_worker_writes_only_session_metrics(
+    monkeypatch,
+    capsys,
+    tmp_path,
+    stats_error,
+):
+    events = []
+
+    class FakeClient:
+        def __init__(self, config):
+            assert config.tables.profile == "production"
+
+        def close(self):
+            events.append("client_closed")
+
+    class FakeStore:
+        def __init__(self, db_uri):
+            assert db_uri
+
+        def close(self):
+            events.append("store_closed")
+
+    class FakeService:
+        def __init__(self, client, store):
+            assert isinstance(client, FakeClient)
+            assert isinstance(store, FakeStore)
+
+        def update_session_metrics(self, session_keys):
+            keys = list(session_keys)
+            events.append(("sessions", keys))
+            if stats_error is not None:
+                raise stats_error
+            return len(keys)
+
+        def rebuild_all_categories(self):
+            pytest.fail("session stats worker must not rebuild categories")
+
+    monkeypatch.setattr(session_stats_worker, "WTGatewayClient", FakeClient)
+    monkeypatch.setattr(session_stats_worker, "TrajectoryStatsStore", FakeStore)
+    monkeypatch.setattr(session_stats_worker, "TrajectoryStatsService", FakeService)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "session_stats_worker.py",
+            "--profile",
+            "production",
+            "--job-id",
+            "job-a",
+            "--session-id",
+            "s2",
+            "s1",
+            "s1",
+            "--confirm-production",
+            "--report-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert session_stats_worker.main() == (1 if stats_error else 0)
+    payload = json.loads(capsys.readouterr().out)
+    assert events[0] == ("sessions", [("job-a", "s1"), ("job-a", "s2")])
+    assert set(events[1:]) == {"store_closed", "client_closed"}
+    assert payload["session_ids"] == ["s1", "s2"]
+    assert payload["status"] == ("FAILED" if stats_error else "SUCCEEDED")
+    assert payload["sessions_updated"] == (0 if stats_error else 2)
+    if stats_error:
+        assert "stats unavailable" in payload["error"]
+    report = json.loads((tmp_path / Path(payload["report_path"]).name).read_text())
+    assert report == payload
+
+
+def test_session_stats_worker_requires_confirmation_before_client_creation(monkeypatch):
+    monkeypatch.setattr(
+        session_stats_worker,
+        "WTGatewayClient",
+        lambda *args, **kwargs: pytest.fail("client must not be created"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "session_stats_worker.py",
+            "--profile",
+            "production",
+            "--job-id",
+            "job-a",
+            "--session-id",
+            "s1",
+            "--report-dir",
+            "unused",
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="require --confirm-production"):
+        session_stats_worker.main()

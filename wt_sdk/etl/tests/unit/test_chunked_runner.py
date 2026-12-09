@@ -30,9 +30,9 @@ LANDING = load_pipeline("landing_enrichment_pipeline")
 SERVING = load_pipeline("landing_to_serving_pipeline")
 
 
-def _table_config():
+def _table_config(profile="test"):
     return TableConfig(
-        profile="test",
+        profile=profile,
         landing_db_uri="memory://landing",
         serving_db_uri="memory://serving",
         landing_table="landing_test",
@@ -48,6 +48,10 @@ def backend(monkeypatch):
         discovery_errors=[],
         reward_calls=[],
         reward_errors=[],
+        delivered_sessions=None,
+        stats_discover_calls=[],
+        category_rebuild_calls=[],
+        category_errors=[],
         events=[],
         clients=[],
     )
@@ -114,8 +118,41 @@ def backend(monkeypatch):
                 raise state.reward_errors.pop(0)
             return {job_id: index + 2 for index, job_id in enumerate(normalized)}
 
+    class FakeStatsStore:
+        def __init__(self, db_uri):
+            self.db_uri = db_uri
+
+        def close(self):
+            return None
+
+    class FakeStatsService:
+        def __init__(self, client, store):
+            self.client = client
+            self.store = store
+
+        def discover_delivered_sessions(self, job_ids):
+            state.stats_discover_calls.append(sorted(job_ids))
+            if state.delivered_sessions is not None:
+                return sorted(state.delivered_sessions)
+            return sorted(
+                (key.job_id, key.session_id)
+                if isinstance(key, SessionKey)
+                else (job_ids[0], str(key))
+                for key in state.sessions.get(SERVING.name, set())
+            )
+
+    def rebuild_categories(store):
+        assert isinstance(store, FakeStatsStore)
+        state.category_rebuild_calls.append(store.db_uri)
+        if state.category_errors:
+            raise state.category_errors.pop(0)
+        return SimpleNamespace(categories_upserted=4, categories_deleted=1)
+
     monkeypatch.setattr(chunked, "WTGatewayClient", FakeClient)
     monkeypatch.setattr(chunked, "ETLEngine", FakeEngine)
+    monkeypatch.setattr(chunked, "TrajectoryStatsStore", FakeStatsStore)
+    monkeypatch.setattr(chunked, "TrajectoryStatsService", FakeStatsService)
+    monkeypatch.setattr(chunked, "rebuild_category_table", rebuild_categories)
     return state
 
 
@@ -150,7 +187,8 @@ def _argument(argv, name):
 
 def _session_ids(argv):
     start = argv.index("--session-id") + 1
-    end = argv.index("--session-batch-size")
+    end_name = "--session-batch-size" if "--session-batch-size" in argv else "--report-dir"
+    end = argv.index(end_name)
     return argv[start:end]
 
 
@@ -205,15 +243,7 @@ def _child_report(argv, status="SUCCEEDED", updates=None):
         "failures": [failure] if failed else [],
         "dirty_sessions": [],
         "failed_row_ids": ["bad-row"] if failed else [],
-        "trajectory_stats": (
-            {
-                "sessions_updated": session_count,
-                "categories_upserted": 1,
-                "categories_deleted": 0,
-            }
-            if pipeline.mode is PipelineMode.SERVING and not failed
-            else None
-        ),
+        "trajectory_stats": None,
     }
     payload.update(updates or {})
     return payload
@@ -231,6 +261,23 @@ class FakeProcess:
         self.stdout = io.StringIO("fake child output\n")
         self.terminated = False
         report_dir = Path(_argument(argv, "--report-dir"))
+        if argv[2] == "wt_sdk.etl.cli.session_stats_worker":
+            failed = report_kind == "failed"
+            payload = {
+                "kind": "session_trajectory_stats",
+                "job_id": _argument(argv, "--job-id"),
+                "session_ids": _session_ids(argv),
+                "status": "FAILED" if failed else "SUCCEEDED",
+                "sessions_updated": 0 if failed else len(_session_ids(argv)),
+                "started_at_ms": 1,
+                "ended_at_ms": 2,
+                "error": "stats failed" if failed else None,
+            }
+            (report_dir / "session-stats.json").write_text(
+                json.dumps(payload),
+                encoding="utf-8",
+            )
+            return
         if report_kind == "malformed":
             (report_dir / "broken.json").write_text("{not-json", encoding="utf-8")
         elif report_kind == "missing":
@@ -269,7 +316,10 @@ def popen(monkeypatch):
     def factory(argv, **kwargs):
         state.calls.append({"argv": list(argv), "kwargs": dict(kwargs)})
         options = state.behavior(argv, len(state.calls)) if state.behavior else {}
-        state.events.append(f"spawn:{_argument(argv, '--pipeline')}")
+        if argv[2] == "wt_sdk.etl.cli.session_stats_worker":
+            state.events.append("spawn:session-stats")
+        else:
+            state.events.append(f"spawn:{_argument(argv, '--pipeline')}")
         return FakeProcess(argv, **options)
 
     monkeypatch.setattr(chunked.subprocess, "Popen", factory)
@@ -284,11 +334,12 @@ def _invoke(
     job_ids=("job-a",),
     chunk_size=2,
     dry_run=True,
+    profile="test",
 ):
     return chunked.run_chunked_pipelines(
         pipelines,
         job_ids=list(job_ids),
-        table_config=_table_config(),
+        table_config=_table_config(profile),
         trainability_policy=TrainabilityPolicy.NORMAL,
         session_batch_size=7,
         sink_batch_size=9,
@@ -409,7 +460,7 @@ def test_child_process_argv_fresh_attempts_and_parent_client_shutdown(
     for call in popen.calls:
         argv = call["argv"]
         kwargs = call["kwargs"]
-        assert argv[:3] == [chunked.sys.executable, "-m", "wt_sdk.etl.cli.run"]
+        assert argv[:3] == [chunked.sys.executable, "-m", "wt_sdk.etl.cli.chunk_worker"]
         assert _argument(argv, "--session-batch-size") == "7"
         assert _argument(argv, "--sink-batch-size") == "9"
         assert "--dry-run" in argv
@@ -544,7 +595,7 @@ def test_failed_child_report_preserves_partial_progress_and_is_replaced_on_retry
     assert report["failed_row_ids"] == ["bad-row"]
     assert [failure["error_type"] for failure in report["failures"]] == ["StageError"]
     assert report["dirty_sessions"] == [{"job_id": "job-a", "session_id": "s1"}]
-    assert report["trajectory_stats"] == failed_updates["trajectory_stats"]
+    assert report["trajectory_stats"] is None
 
     popen.behavior = None
     second, second_exit = _invoke(
@@ -561,11 +612,7 @@ def test_failed_child_report_preserves_partial_progress_and_is_replaced_on_retry
     assert second[0]["failed_rows"] == 0
     assert second[0]["serving_rows_upserted"] == 4
     assert second[0]["sessions_succeeded"] == 2
-    assert second[0]["trajectory_stats"] == {
-        "sessions_updated": 2,
-        "categories_upserted": 1,
-        "categories_deleted": 0,
-    }
+    assert second[0]["trajectory_stats"] is None
 
 
 def test_same_command_skips_success_and_retries_failed_chunk_without_double_counting(
@@ -672,13 +719,139 @@ def test_serving_reward_is_finalized_once_per_job_and_retried_without_replaying_
     assert second_exit == 0
     assert len(popen.calls) == 2
     assert backend.reward_calls == [["job-a", "job-b"], ["job-a", "job-b"]]
-    assert all("--skip-serving-reward-count" in call["argv"] for call in popen.calls)
+    assert all("--skip-serving-reward-count" not in call["argv"] for call in popen.calls)
+    assert all(call["argv"][2] == "wt_sdk.etl.cli.chunk_worker" for call in popen.calls)
     assert second[0]["serving_reward_positive_rows_by_job_id"] == {"job-a": 2, "job-b": 3}
     assert second[0]["serving_reward_positive_rows"] == 5
+    assert second[0]["trajectory_stats"] is None
+
+
+def test_serving_chunks_finish_before_session_and_category_stats(
+    tmp_path,
+    backend,
+    popen,
+    capsys,
+):
+    backend.sessions[SERVING.name] = {
+        SessionKey("job-a", "s1"),
+        SessionKey("job-a", "s2"),
+    }
+    backend.delivered_sessions = {("job-a", "s1")}
+
+    outputs, exit_code = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        chunk_size=1,
+        dry_run=False,
+        profile="production",
+    )
+
+    assert exit_code == 0
+    assert popen.events == [
+        f"spawn:{SERVING.name}",
+        f"spawn:{SERVING.name}",
+        "spawn:session-stats",
+    ]
+    stats_argv = popen.calls[-1]["argv"]
+    assert stats_argv[2] == "wt_sdk.etl.cli.session_stats_worker"
+    assert _session_ids(stats_argv) == ["s1"]
+    assert backend.stats_discover_calls == [["job-a"]]
+    assert len(backend.category_rebuild_calls) == 1
+    assert outputs[0]["trajectory_stats"] == {
+        "sessions_updated": 1,
+        "categories_upserted": 4,
+        "categories_deleted": 1,
+    }
+    console = capsys.readouterr().out
+    markers = [
+        "[P2-SERVING]",
+        "[P2-SESSION-STATS] SERVING_DELIVERY_COMPLETED",
+        "[P2-CATEGORY-STATS]",
+        "[P2-DONE] ETL_COMPLETED",
+    ]
+    positions = [console.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert "[P2-SERVING] fake child output" in console
+    assert "[P2-SESSION-STATS] fake child output" in console
+
+
+def test_session_stats_failure_resumes_without_replaying_serving(
+    tmp_path,
+    backend,
+    popen,
+):
+    backend.sessions[SERVING.name] = {SessionKey("job-a", "s1")}
+
+    def fail_first_stats(argv, _index):
+        if argv[2] == "wt_sdk.etl.cli.session_stats_worker":
+            return {"report_kind": "failed"}
+        return {}
+
+    popen.behavior = fail_first_stats
+    first, first_exit = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        dry_run=False,
+        profile="production",
+    )
+
+    assert first_exit == 1
+    assert first[0]["failures"][-1]["error_type"] == "TrajectoryStatsFailed"
+    assert _only_plan(tmp_path)["trajectory_stats"]["status"] == "FAILED"
+
+    popen.behavior = None
+    second, second_exit = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        dry_run=False,
+        profile="production",
+    )
+
+    assert second_exit == 0
+    assert len(popen.calls) == 3
+    assert [call["argv"][2] for call in popen.calls] == [
+        "wt_sdk.etl.cli.chunk_worker",
+        "wt_sdk.etl.cli.session_stats_worker",
+        "wt_sdk.etl.cli.session_stats_worker",
+    ]
+    assert backend.stats_discover_calls == [["job-a"]]
+    assert len(backend.category_rebuild_calls) == 1
+    assert second[0]["trajectory_stats"]["sessions_updated"] == 1
+
+
+def test_category_failure_retries_only_category_rebuild(tmp_path, backend, popen):
+    backend.sessions[SERVING.name] = {SessionKey("job-a", "s1")}
+    backend.category_errors.append(RuntimeError("category unavailable"))
+
+    first, first_exit = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        dry_run=False,
+        profile="production",
+    )
+    assert first_exit == 1
+    assert "category unavailable" in first[0]["failures"][-1]["message"]
+
+    second, second_exit = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        dry_run=False,
+        profile="production",
+    )
+
+    assert second_exit == 0
+    assert len(popen.calls) == 2
+    assert backend.stats_discover_calls == [["job-a"]]
+    assert len(backend.category_rebuild_calls) == 2
     assert second[0]["trajectory_stats"] == {
-        "sessions_updated": 2,
-        "categories_upserted": 2,
-        "categories_deleted": 0,
+        "sessions_updated": 1,
+        "categories_upserted": 4,
+        "categories_deleted": 1,
     }
 
 

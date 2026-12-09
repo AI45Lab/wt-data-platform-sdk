@@ -137,8 +137,10 @@ class FakeStore:
         self.session_writes = []
         self.category_writes = []
         self.category_deletes = []
+        self.session_reads = 0
 
     def list_session_rows(self):
+        self.session_reads += 1
         return list(self.session_rows)
 
     def list_category_rows(self):
@@ -205,6 +207,23 @@ def test_update_sessions_combines_split_shards_and_recomputes_whole_category():
     assert category["total_tokens_mean"] == 20.0
     assert category["total_tokens_median"] == 20.0
     assert category["total_steps_max"] == 2
+
+
+def test_update_session_metrics_does_not_read_or_update_categories():
+    client = FakeClient(landing_rows=[landing_row(JOB_ID, "s1", 1, 10)])
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    updated = service.update_session_metrics(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+    )
+
+    assert updated == 1
+    assert store.session_reads == 0
+    assert store.session_writes[0][0]["total_tokens"] == 10
+    assert store.category_writes == []
+    assert store.category_deletes == []
 
 
 def test_update_sessions_reads_tokens_info_and_prefers_it_over_legacy_usage():

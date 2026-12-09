@@ -96,6 +96,31 @@ class TrajectoryStatsService:
             landing_id_page_size=landing_id_page_size,
         )
 
+    def update_session_metrics(
+        self,
+        session_keys: Iterable[SessionIdentity],
+        *,
+        updated_at_ms: Optional[int] = None,
+        landing_page_size: int = 100,
+        landing_id_page_size: int = 1000,
+    ) -> int:
+        """Recompute and upsert session rows without updating category aggregates."""
+        keys = self._validated_session_keys(
+            session_keys,
+            landing_page_size=landing_page_size,
+            landing_id_page_size=landing_id_page_size,
+        )
+        if not keys:
+            return 0
+        computed_rows = self._compute_session_rows(
+            keys,
+            updated_at_ms=sdk_time.now_ms() if updated_at_ms is None else updated_at_ms,
+            landing_page_size=landing_page_size,
+            landing_id_page_size=landing_id_page_size,
+        )
+        self.store.upsert_session_rows(computed_rows)
+        return len(computed_rows)
+
     def update_sessions(
         self,
         session_keys: Iterable[SessionIdentity],
@@ -105,11 +130,11 @@ class TrajectoryStatsService:
         landing_id_page_size: int = 1000,
     ) -> TrajectoryStatsUpdate:
         """Idempotently recompute complete parent sessions from all landing shards."""
-        if landing_page_size <= 0:
-            raise ValueError("landing_page_size must be positive")
-        if landing_id_page_size <= 0:
-            raise ValueError("landing_id_page_size must be positive")
-        keys = sorted({_session_identity(key) for key in session_keys})
+        keys = self._validated_session_keys(
+            session_keys,
+            landing_page_size=landing_page_size,
+            landing_id_page_size=landing_id_page_size,
+        )
         if not keys:
             return TrajectoryStatsUpdate()
         timestamp = sdk_time.now_ms() if updated_at_ms is None else updated_at_ms
@@ -172,6 +197,19 @@ class TrajectoryStatsService:
     ) -> TrajectoryStatsUpdate:
         """Rebuild every category from the complete new session table."""
         return rebuild_category_table(self.store, updated_at_ms=updated_at_ms)
+
+    @staticmethod
+    def _validated_session_keys(
+        session_keys: Iterable[SessionIdentity],
+        *,
+        landing_page_size: int,
+        landing_id_page_size: int,
+    ) -> list[SessionIdentity]:
+        if landing_page_size <= 0:
+            raise ValueError("landing_page_size must be positive")
+        if landing_id_page_size <= 0:
+            raise ValueError("landing_id_page_size must be positive")
+        return sorted({_session_identity(key) for key in session_keys})
 
     def _compute_session_rows(
         self,

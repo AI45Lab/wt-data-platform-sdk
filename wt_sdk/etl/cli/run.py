@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -190,14 +191,24 @@ def _pending_dirty_sessions(
     return dirty_sessions - serving_summary.successful_sessions
 
 
+def _stage_log(stage: str, message: str) -> None:
+    print(f"[{stage}] {message}", file=sys.stderr, flush=True)
+
+
 def _run_trajectory_stats_update(client, session_keys: set[SessionKey]) -> dict:
     """Update production statistics after serving rows have been published."""
     with TrajectoryStatsStore() as store:
         service = TrajectoryStatsService(client, store)
-        result = service.update_sessions(
+        sessions_updated = service.update_session_metrics(
             (key.job_id, key.session_id) for key in sorted(session_keys)
         )
-    return asdict(result)
+        _stage_log("P2-CATEGORY-STATS", "rebuilding category trajectory statistics")
+        category_result = service.rebuild_all_categories()
+    return {
+        "sessions_updated": sessions_updated,
+        "categories_upserted": category_result.categories_upserted,
+        "categories_deleted": category_result.categories_deleted,
+    }
 
 
 def _inspection_payload(
@@ -478,6 +489,8 @@ def main() -> int:
             started_at_ms = sdk_time.now_ms()
             pipeline_run_id = _new_pipeline_run_id(pipeline, started_at_ms)
             unexpected_failure = False
+            if pipeline.mode is PipelineMode.SERVING:
+                _stage_log("P2-SERVING", f"pipeline={pipeline.name} starting serving delivery")
             try:
                 if args.session:
                     summary = engine.run_sessions(
@@ -590,30 +603,6 @@ def main() -> int:
             if pipeline.mode is PipelineMode.LANDING:
                 dirty_sessions.update(summary.dirty_sessions)
             trajectory_stats = None
-            if (
-                pipeline.mode is PipelineMode.SERVING
-                and table_config.profile == "production"
-                and not args.dry_run
-                and not unexpected_failure
-                and summary.delivered_sessions
-            ):
-                try:
-                    trajectory_stats = _run_trajectory_stats_update(
-                        client,
-                        summary.delivered_sessions,
-                    )
-                except Exception as exc:
-                    summary.add_failure(
-                        RecordFailure(
-                            record_id=None,
-                            job_id="",
-                            session_id="",
-                            stage_name="__trajectory_stats__",
-                            error_type=type(exc).__name__,
-                            message=f"failed to update trajectory statistics: {exc}",
-                        )
-                    )
-                    exit_code = 1
             serving_reward_positive_rows_by_job_id = None
             if (
                 pipeline.mode is PipelineMode.SERVING
@@ -641,6 +630,39 @@ def main() -> int:
                         )
                     )
                     exit_code = 1
+            if (
+                pipeline.mode is PipelineMode.SERVING
+                and table_config.profile == "production"
+                and not args.dry_run
+                and not unexpected_failure
+                and summary.status == "SUCCEEDED"
+                and summary.delivered_sessions
+            ):
+                _stage_log(
+                    "P2-SESSION-STATS",
+                    "SERVING_DELIVERY_COMPLETED "
+                    f"job_ids={sorted(summary.job_ids)} "
+                    f"serving_rows={summary.serving_rows_upserted} "
+                    f"delivered_sessions={len(summary.delivered_sessions)} "
+                    f"report_dir={args.report_dir}",
+                )
+                try:
+                    trajectory_stats = _run_trajectory_stats_update(
+                        client,
+                        summary.delivered_sessions,
+                    )
+                except Exception as exc:
+                    summary.add_failure(
+                        RecordFailure(
+                            record_id=None,
+                            job_id="",
+                            session_id="",
+                            stage_name="__trajectory_stats__",
+                            error_type=type(exc).__name__,
+                            message=f"failed to update trajectory statistics: {exc}",
+                        )
+                    )
+                    exit_code = 1
             ended_at_ms = sdk_time.now_ms()
             payload = _summary_payload(
                 summary,
@@ -654,6 +676,12 @@ def main() -> int:
             )
             _write_report(payload, args.report_dir)
             outputs.append(payload)
+            if pipeline.mode is PipelineMode.SERVING and payload["status"] == "SUCCEEDED":
+                _stage_log(
+                    "P2-DONE",
+                    f"ETL_COMPLETED pipeline={pipeline.name} "
+                    f"report_path={payload['report_path']}",
+                )
             if unexpected_failure:
                 break
     finally:
