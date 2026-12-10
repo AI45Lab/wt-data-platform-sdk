@@ -87,6 +87,31 @@ context.warn(
 patch；后续 stage、当前 session 的 sink 和其他 session 都照常执行。Warning 不等同于 patch，
 不会单独选择 record，也不会改变业务输出。
 
+如果 stage 只检查轨迹格式并发出 warning、不修改任何字段，应显式声明 `output_fields = ()`，
+并在 `transform_session()` 中返回 `{}`：
+
+```python
+class MockedValidateTrajectoryStage(ETLStage):
+    """仅用于说明 warning-only contract 的 mocked 示例。"""
+
+    name = "mocked_validate_trajectory"
+    required_fields = ("id", "messages")
+    output_fields = ()
+
+    def transform_session(self, session, context):
+        for record in session:
+            if not mocked_has_valid_trajectory_format(record):
+                context.warn(
+                    f"invalid trajectory format for record {record['id']}",
+                    warning_type="InvalidTrajectoryFormat",
+                )
+        return {}
+```
+
+这种 stage 不得返回任何 record patch，也不会选择 record 或自行产生 landing update、serving
+upsert；同一 pipeline 中其他 stage 的执行和输出语义不变。省略 `output_fields` 与显式空元组
+等价，但检查型 stage 建议显式写出，以清楚表达不产出字段的意图。
+
 Warning 会按发出顺序写入最终 JSON report 的 `warnings`，包含 `job_id`、`session_id`、
 `stage_name`、`warning_type` 和 `message`。Report 同时给出 `warning_count` 和
 `sessions_warned`。仅有 warning 的 pipeline 状态仍是
@@ -162,6 +187,7 @@ def transform_session(self, session, context):
 - 不得修改 `id`、`job_id`、`session_id`、`created_at`、`source_updated_at`、
   `serving_updated_at`。不要手动调用 update/upsert 或更新时间戳。
 - `required_fields` 声明 stage 会读取的 schema 字段；`output_fields` 声明唯一允许返回的字段。
+  只检查并发出 warning 的 stage 可以声明 `output_fields = ()`，此时必须返回空 session patch。
 - Pipeline 的 `source_columns` 声明 dldb session load 的列投影。默认 landing projection
   由 session 校验字段与所有 stage 输入/输出推导；serving 若使用自定义窄投影，必须确保
   stage outputs 能补齐最终完整 serving row，不能让未读取的字段在 upsert 时被静默写成 null。

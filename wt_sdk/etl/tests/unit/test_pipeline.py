@@ -396,6 +396,64 @@ def test_stage_warning_is_reported_without_interrupting_stage_or_downstream_logi
     }
 
 
+def test_warning_only_stage_allows_empty_output_fields_without_selecting_rows():
+    class ValidateTrajectoryStage(ETLStage):
+        name = "validate_trajectory"
+        required_fields = ("id", "messages")
+        output_fields = ()
+
+        def transform_session(self, session, context):
+            context.warn(
+                f"invalid trajectory format for record {session[0]['id']}",
+                warning_type="InvalidTrajectoryFormat",
+            )
+            return {}
+
+    pipeline = PipelineDefinition(
+        name="warning_only_pipeline",
+        version="1",
+        mode=PipelineMode.LANDING,
+        stages=(ValidateTrajectoryStage(),),
+    )
+
+    result = pipeline.process_session([_row()])
+
+    assert result.source_rows == 1
+    assert result.selected_rows == 0
+    assert result.successful_rows == 0
+    assert result.landing_patches == ()
+    assert result.failures == ()
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert warning.stage_name == "validate_trajectory"
+    assert warning.warning_type == "InvalidTrajectoryFormat"
+    assert warning.message == "invalid trajectory format for record row-1"
+
+
+def test_stage_without_output_fields_cannot_return_a_patch():
+    class InvalidWarningOnlyStage(ETLStage):
+        name = "invalid_warning_only"
+
+        def transform_session(self, session, context):
+            del context
+            return {session[0]["id"]: {"messages": "unexpected"}}
+
+    pipeline = PipelineDefinition(
+        name="invalid_warning_only_pipeline",
+        version="1",
+        mode=PipelineMode.LANDING,
+        stages=(InvalidWarningOnlyStage(),),
+    )
+
+    result = pipeline.process_session([_row()], collect_failures=True)
+
+    assert result.successful_rows == 0
+    assert result.landing_patches == ()
+    assert len(result.failures) == 1
+    assert result.failures[0].error_type == "StageTransformError"
+    assert "returned undeclared fields" in result.failures[0].message
+
+
 def test_stage_warning_is_retained_when_stage_later_fails():
     class WarnThenFailStage(ETLStage):
         name = "warn_then_fail"
