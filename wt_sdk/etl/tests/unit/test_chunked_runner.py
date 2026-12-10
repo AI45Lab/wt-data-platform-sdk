@@ -49,6 +49,7 @@ def backend(monkeypatch):
         discovery_errors=[],
         reward_calls=[],
         reward_errors=[],
+        reward_session_counts=None,
         delivered_sessions=None,
         stats_discover_calls=[],
         category_key_reads=[],
@@ -113,12 +114,19 @@ def backend(monkeypatch):
             )
             return normalized_keys
 
-        def count_serving_reward_positive_rows(self, job_ids):
+        def count_serving_reward_positive_metrics(self, job_ids):
             normalized = sorted(job_ids)
             state.reward_calls.append(normalized)
             if state.reward_errors:
                 raise state.reward_errors.pop(0)
-            return {job_id: index + 2 for index, job_id in enumerate(normalized)}
+            session_counts = state.reward_session_counts or {}
+            return {
+                job_id: {
+                    "rows": index + 2,
+                    "sessions": session_counts.get(job_id, index + 2),
+                }
+                for index, job_id in enumerate(normalized)
+            }
 
     class FakeStatsStore:
         def __init__(self, db_uri):
@@ -894,6 +902,102 @@ def test_replaying_invalidated_serving_chunk_refreshes_reward_counts(
     assert backend.reward_calls == [["job-a"], ["job-a"]]
     assert _only_plan(tmp_path)["chunks"][0]["attempt"] == 2
     assert outputs[0]["serving_reward_positive_rows_by_job_id"] == {"job-a": 2}
+
+
+def test_session_success_rates_use_p1_totals_and_weighted_aggregate(
+    tmp_path,
+    backend,
+    popen,
+):
+    backend.sessions[LANDING.name] = {
+        SessionKey("job-a", "a1"),
+        SessionKey("job-a", "a2"),
+        SessionKey("job-a", "a3"),
+        SessionKey("job-a", "a4"),
+        SessionKey("job-b", "b1"),
+        SessionKey("job-b", "b2"),
+    }
+    backend.sessions[SERVING.name] = {
+        SessionKey("job-a", "a1"),
+        SessionKey("job-a", "a2"),
+        SessionKey("job-b", "b1"),
+    }
+    backend.reward_session_counts = {"job-a": 1, "job-b": 1}
+
+    outputs, exit_code = _invoke(
+        tmp_path,
+        [LANDING, SERVING],
+        backend,
+        job_ids=("job-a", "job-b"),
+        chunk_size=2,
+        dry_run=False,
+    )
+
+    assert exit_code == 0
+    report = outputs[1]
+    assert report["serving_reward_positive_rows_by_job_id"] == {
+        "job-a": 2,
+        "job-b": 3,
+    }
+    assert report["serving_reward_positive_sessions_by_job_id"] == {
+        "job-a": 1,
+        "job-b": 1,
+    }
+    assert report["serving_reward_positive_sessions"] == 2
+    assert report["p1_sessions_processed_by_job_id"] == {"job-a": 4, "job-b": 2}
+    assert report["p1_sessions_processed"] == 6
+    assert report["session_success_rate_by_job_id"] == {
+        "job-a": 0.25,
+        "job-b": 0.5,
+    }
+    assert report["session_success_rate"] == 0.3333
+    assert report["audit"]["serving_reward_positive_sessions"] == 2
+    assert report["audit"]["p1_sessions_processed"] == 6
+    assert report["audit"]["session_success_rate"] == 0.3333
+
+
+def test_session_success_rate_does_not_use_p2_as_missing_p1_denominator(
+    tmp_path,
+    backend,
+    popen,
+):
+    backend.sessions[SERVING.name] = {
+        SessionKey("job-a", "s1"),
+        SessionKey("job-a", "s2"),
+    }
+    backend.reward_session_counts = {"job-a": 1}
+
+    outputs, exit_code = _invoke(tmp_path, [SERVING], backend, dry_run=False)
+
+    assert exit_code == 0
+    report = outputs[0]
+    assert report["serving_reward_positive_sessions"] == 1
+    assert report["p1_sessions_processed"] is None
+    assert report["p1_sessions_processed_by_job_id"] == {}
+    assert report["session_success_rate"] is None
+    assert report["session_success_rate_by_job_id"] == {}
+
+
+def test_legacy_successful_finalization_is_refreshed_for_session_metrics(
+    tmp_path,
+    backend,
+    popen,
+):
+    backend.sessions[SERVING.name] = {SessionKey("job-a", "s1")}
+    _invoke(tmp_path, [SERVING], backend, dry_run=False)
+    state_path = Path(tmp_path) / "chunk_state.json"
+    state = json.loads(state_path.read_text())
+    finalization = next(iter(state["plans"].values()))["finalization"]
+    del finalization["session_counts"]
+    del finalization["p1_session_counts"]
+    state_path.write_text(json.dumps(state))
+
+    outputs, exit_code = _invoke(tmp_path, [SERVING], backend, dry_run=False)
+
+    assert exit_code == 0
+    assert len(popen.calls) == 1
+    assert backend.reward_calls == [["job-a"], ["job-a"]]
+    assert outputs[0]["serving_reward_positive_sessions"] == 2
 
 
 def test_report_directory_lock_rejects_concurrent_parent(tmp_path, backend):

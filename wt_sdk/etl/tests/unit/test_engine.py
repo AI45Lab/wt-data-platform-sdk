@@ -90,6 +90,8 @@ class FakeGatewayClient:
                 row for row in rows
                 if str(row.get("session_id")) in expected_sessions
             ]
+        if re.search(r"\breward\s*>\s*0\b", filter_query):
+            rows = [row for row in rows if (row.get("reward") or 0) > 0]
         if re.search(r"\bis_trainable\s*=\s*true\b", filter_query, re.IGNORECASE):
             rows = [row for row in rows if row.get("is_trainable") is True]
         if re.search(
@@ -1042,3 +1044,30 @@ def test_serving_sink_batch_is_bounded_and_preserves_partial_progress():
     assert summary.failed_rows == 1
     assert summary.failures[0].record_id == "row-2"
     assert summary.failures[0].stage_name == "__serving_sink__"
+
+
+def test_reward_positive_metrics_deduplicate_sessions_in_the_same_job_scan():
+    rows = [
+        _row(id="a-1", job_id="job-a", session_id="s1", reward=1, _bucket=1),
+        _row(id="a-2", job_id="job-a", session_id="s1", reward=2, _bucket=1),
+        _row(id="a-3", job_id="job-a", session_id="s2", reward=0.5, _bucket=1),
+        _row(id="a-4", job_id="job-a", session_id="", reward=1, _bucket=1),
+        _row(id="a-5", job_id="job-a", session_id=None, reward=1, _bucket=1),
+        _row(id="a-6", job_id="job-a", session_id="s3", reward=0, _bucket=1),
+        _row(id="b-1", job_id="job-b", session_id="s8", reward=-1, _bucket=2),
+        _row(id="b-2", job_id="job-b", session_id="s9", reward=3, _bucket=2),
+    ]
+    client = FakeGatewayClient(rows)
+
+    metrics = ETLEngine(client).count_serving_reward_positive_metrics(
+        ["job-b", "job-a", "job-a"]
+    )
+
+    assert metrics == {
+        "job-a": {"rows": 5, "sessions": 2},
+        "job-b": {"rows": 1, "sessions": 1},
+    }
+    assert [call["partition"] for call in client.query_calls] == ["job-a", "job-b"]
+    assert all(
+        call["columns"] == ["id", "session_id"] for call in client.query_calls
+    )

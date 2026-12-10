@@ -21,7 +21,14 @@ from uuid import uuid4
 
 import wt_sdk._time as sdk_time
 from wt_sdk import GatewayConfig, TableConfig, WTGatewayClient
-from wt_sdk.etl import ETLEngine, ETLRunFailed, PipelineDefinition, PipelineMode, RunSummary
+from wt_sdk.etl import (
+    ETLEngine,
+    ETLRunFailed,
+    PipelineDefinition,
+    PipelineMode,
+    RunSummary,
+    load_pipeline,
+)
 from wt_sdk.etl.policy import TrainabilityPolicy
 from wt_sdk.etl.rss import RSSMonitor
 from wt_sdk.trajectory_stats.service import TrajectoryStatsService
@@ -217,6 +224,16 @@ def _chunk_sessions(
     return chunks, sequence
 
 
+def _new_finalization_state() -> dict:
+    return {
+        "status": "PENDING",
+        "error": None,
+        "counts": None,
+        "session_counts": None,
+        "p1_session_counts": None,
+    }
+
+
 def _new_trajectory_stats_state() -> dict:
     return {
         "initialized": False,
@@ -241,7 +258,7 @@ def _new_plan(identity: dict, plan_id: str, chunk_size: int) -> dict:
         "chunks": [],
         "next_chunk_sequence": 1,
         "status": "PENDING",
-        "finalization": {"status": "PENDING", "error": None, "counts": None},
+        "finalization": _new_finalization_state(),
         "trajectory_stats": _new_trajectory_stats_state(),
     }
 
@@ -439,7 +456,7 @@ def _read_successful_report(
 
 def _invalidate_serving_finalization(plan: dict, pipeline: PipelineDefinition) -> None:
     if pipeline.mode is PipelineMode.SERVING and not plan["identity"]["dry_run"]:
-        plan["finalization"] = {"status": "PENDING", "error": None, "counts": None}
+        plan["finalization"] = _new_finalization_state()
         plan["trajectory_stats"] = _new_trajectory_stats_state()
 
 
@@ -928,6 +945,12 @@ def _aggregate_report(
         "failed_sub_job_ids": [],
         "serving_reward_positive_rows": None,
         "serving_reward_positive_rows_by_job_id": {},
+        "serving_reward_positive_sessions": None,
+        "serving_reward_positive_sessions_by_job_id": {},
+        "p1_sessions_processed": None,
+        "p1_sessions_processed_by_job_id": {},
+        "session_success_rate": None,
+        "session_success_rate_by_job_id": {},
         "trajectory_stats": None,
         "warning_count": 0,
         "warnings": [],
@@ -1068,9 +1091,39 @@ def _aggregate_report(
         payload["failed_rows"] += 1
 
     counts = finalization.get("counts") if finalization.get("status") == "SUCCEEDED" else None
+    session_counts = (
+        finalization.get("session_counts")
+        if finalization.get("status") == "SUCCEEDED"
+        else None
+    )
+    p1_session_counts = (
+        finalization.get("p1_session_counts")
+        if finalization.get("status") == "SUCCEEDED"
+        else None
+    )
     if counts is not None:
         payload["serving_reward_positive_rows_by_job_id"] = counts
         payload["serving_reward_positive_rows"] = sum(counts.values())
+    if session_counts is not None:
+        payload["serving_reward_positive_sessions_by_job_id"] = session_counts
+        payload["serving_reward_positive_sessions"] = sum(session_counts.values())
+    if p1_session_counts:
+        payload["p1_sessions_processed_by_job_id"] = p1_session_counts
+        payload["p1_sessions_processed"] = sum(p1_session_counts.values())
+        payload["session_success_rate_by_job_id"] = {
+            job_id: (
+                round(session_counts[job_id] / session_total, 4)
+                if session_total
+                else None
+            )
+            for job_id, session_total in p1_session_counts.items()
+        }
+        if payload["p1_sessions_processed"]:
+            payload["session_success_rate"] = round(
+                payload["serving_reward_positive_sessions"]
+                / payload["p1_sessions_processed"],
+                4,
+            )
     payload["trajectory_stats"] = _trajectory_stats_counts(plan, pipeline)
     if (
         plan.get("discovery_status") == "SUCCEEDED"
@@ -1147,6 +1200,13 @@ def _aggregate_report(
     }
     if counts is not None:
         payload["audit"]["serving_reward_positive_rows"] = sum(counts.values())
+    if session_counts is not None:
+        payload["audit"]["serving_reward_positive_sessions"] = sum(
+            session_counts.values()
+        )
+    if p1_session_counts:
+        payload["audit"]["p1_sessions_processed"] = sum(p1_session_counts.values())
+        payload["audit"]["session_success_rate"] = payload["session_success_rate"]
     return payload
 
 
@@ -1247,13 +1307,47 @@ def _discover_and_initialize_plan(
         next_chunk_sequence=next_sequence,
         chunk_size=chunk_size,
         status="PENDING",
-        finalization={"status": "PENDING", "error": None, "counts": None},
+        finalization=_new_finalization_state(),
         trajectory_stats=_new_trajectory_stats_state(),
     )
     if pipeline.mode is PipelineMode.LANDING or plan["identity"]["dry_run"]:
         plan["finalization"]["status"] = "SUCCEEDED"
         plan["finalization"]["counts"] = None
     _atomic_write_json(state_path, state)
+
+
+def _p1_session_counts(
+    plan: dict,
+    *,
+    table_config: TableConfig,
+    trainability_policy: TrainabilityPolicy,
+    state: dict,
+) -> dict[str, int]:
+    landing_pipeline = load_pipeline("landing_enrichment_pipeline")
+    identity = _plan_identity(
+        landing_pipeline,
+        plan["identity"]["job_ids"],
+        table_config,
+        trainability_policy,
+        plan["identity"]["dry_run"],
+    )
+    landing_plan = state["plans"].get(_plan_id(identity))
+    if landing_plan is None or landing_plan.get("status") != "SUCCEEDED":
+        return {}
+    counts = {job_id: 0 for job_id in plan["identity"]["job_ids"]}
+    for session in landing_plan.get("sessions", []):
+        job_id = session.get("job_id")
+        if job_id in counts:
+            counts[job_id] += 1
+    return counts
+
+
+def _serving_finalization_complete(plan: dict) -> bool:
+    finalization = plan.get("finalization") or {}
+    return finalization.get("status") == "SUCCEEDED" and all(
+        isinstance(finalization.get(field), dict)
+        for field in ("counts", "session_counts", "p1_session_counts")
+    )
 
 
 def _finalize_serving_reward_counts(
@@ -1276,25 +1370,48 @@ def _finalize_serving_reward_counts(
             session_batch_size,
             sink_batch_size,
         )
-        counts = engine.count_serving_reward_positive_rows(plan["identity"]["job_ids"])
-        if set(counts) != set(plan["identity"]["job_ids"]):
-            raise ValueError(f"reward count jobs do not match the plan: {counts}")
-        if any(
-            not isinstance(value, int) or isinstance(value, bool) or value < 0
-            for value in counts.values()
-        ):
-            raise ValueError(f"reward counts must be non-negative integers: {counts}")
+        metrics = engine.count_serving_reward_positive_metrics(
+            plan["identity"]["job_ids"]
+        )
+        if set(metrics) != set(plan["identity"]["job_ids"]):
+            raise ValueError(f"reward count jobs do not match the plan: {metrics}")
+        for job_metrics in metrics.values():
+            if not isinstance(job_metrics, dict) or any(
+                not isinstance(job_metrics.get(field), int)
+                or isinstance(job_metrics.get(field), bool)
+                or job_metrics[field] < 0
+                for field in ("rows", "sessions")
+            ):
+                raise ValueError(
+                    f"reward row/session counts must be non-negative integers: {metrics}"
+                )
+        counts = {
+            job_id: job_metrics["rows"] for job_id, job_metrics in metrics.items()
+        }
+        session_counts = {
+            job_id: job_metrics["sessions"] for job_id, job_metrics in metrics.items()
+        }
+        p1_session_counts = _p1_session_counts(
+            plan,
+            table_config=table_config,
+            trainability_policy=trainability_policy,
+            state=state,
+        )
     except Exception as exc:
         plan["finalization"] = {
             "status": "FAILED",
-            "error": f"failed to count serving rows with reward > 0: {exc}",
+            "error": f"failed to count serving rows/sessions with reward > 0: {exc}",
             "counts": None,
+            "session_counts": None,
+            "p1_session_counts": None,
         }
     else:
         plan["finalization"] = {
             "status": "SUCCEEDED",
             "error": None,
             "counts": counts,
+            "session_counts": session_counts,
+            "p1_session_counts": p1_session_counts,
             "completed_at_ms": sdk_time.now_ms(),
         }
     finally:
@@ -1587,7 +1704,7 @@ def _run_pipeline(
         and not dry_run
         and all_chunks_succeeded
         and not control.stop_requested
-        and plan["finalization"].get("status") != "SUCCEEDED"
+        and not _serving_finalization_complete(plan)
     ):
         _finalize_serving_reward_counts(
             plan,
