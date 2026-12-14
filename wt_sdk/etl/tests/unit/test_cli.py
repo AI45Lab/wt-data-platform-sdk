@@ -25,6 +25,7 @@ def test_builtin_pipeline_short_name_is_directly_loadable():
 
     assert pipeline.name == "landing_to_serving_pipeline"
     assert [stage.name for stage in pipeline.ordered_stages] == [
+        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
@@ -240,6 +241,7 @@ def test_list_pipelines_uses_short_module_names(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["pipelines"] == [
         "landing_enrichment_pipeline",
         "landing_to_serving_pipeline",
+        "trajectory_check_only_pipeline",
     ]
 
 
@@ -275,6 +277,7 @@ def test_stage_introspection_does_not_create_database_client(
     assert payload["valid"] is True
     assert payload["pipeline_count"] == 1
     assert payload["pipelines"][0]["execution_order"] == [
+        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",

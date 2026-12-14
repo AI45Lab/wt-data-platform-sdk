@@ -7,6 +7,7 @@ from ..pipeline import PipelineDefinition
 from ..stages import (
     BuildChosenTraceStage,
     BuildSearchTextStage,
+    CheckTrajectoryStage,
     DeriveJobTagsStage,
 )
 
@@ -16,7 +17,7 @@ def build_pipeline() -> PipelineDefinition:
 
     return PipelineDefinition(
         name="landing_to_serving_pipeline",
-        version="3",
+        version="4",
         mode=PipelineMode.SERVING,
         input_scope=PipelineInputScope.MATCHED_ROWS,
         source_columns=tuple(
@@ -31,6 +32,7 @@ def build_pipeline() -> PipelineDefinition:
             }
         ),
         stages=(
+            CheckTrajectoryStage(),
             BuildChosenTraceStage(),
             DeriveJobTagsStage(),
             BuildSearchTextStage(),

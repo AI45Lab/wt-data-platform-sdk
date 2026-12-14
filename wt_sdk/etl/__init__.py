@@ -47,6 +47,7 @@ from .stage import (
 from .stages import (
     BuildChosenTraceStage,
     BuildSearchTextStage,
+    CheckTrajectoryStage,
     DeriveJobTagsStage,
     FreeCotStage,
     UpdateIsTrainableStage,
@@ -55,6 +56,7 @@ from .stages import (
 __all__ = [
     "BuildChosenTraceStage",
     "BuildSearchTextStage",
+    "CheckTrajectoryStage",
     "Checkpoint",
     "CheckpointError",
     "DEFAULT_CHECKPOINT_TABLE",
