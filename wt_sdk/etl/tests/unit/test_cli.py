@@ -241,7 +241,6 @@ def test_list_pipelines_uses_short_module_names(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["pipelines"] == [
         "landing_enrichment_pipeline",
         "landing_to_serving_pipeline",
-        "trajectory_check_only_pipeline",
     ]
 
 

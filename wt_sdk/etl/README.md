@@ -161,21 +161,30 @@ incremental 模式会使用 checkpoint。
 
 ## 当前 pipeline 与 stage 清单
 
-| Pipeline | 模式 | 当前 stage | 当前状态 |
+| Pipeline | 模式 | 版本 | Stage（按执行顺序） |
 | --- | --- | --- | --- |
-| `landing_enrichment_pipeline` | landing 原地更新 | `update_is_trainable`、`freecot` | v7；完整 session 上计算 trainability，并在后续 stage 中补充可用的 Claude/GPT reasoning。 |
-| `landing_to_serving_pipeline` | landing → serving | `build_chosen_trace`、`derive_job_tags`、`build_search_text` | v3；可用于现有 OpenCode 轨迹，仅处理 `is_trainable is True` 的行。 |
+| `landing_enrichment_pipeline` | landing 原地更新 | v7 | `update_is_trainable`、`freecot` |
+| `landing_to_serving_pipeline` | landing → serving | v4 | `check_trajectory`、`build_chosen_trace`、`derive_job_tags`、`build_search_text` |
 
-`build_chosen_trace` 将 `messages + response` 写入 `chosen_trace`；`derive_job_tags` 从
-`job_id` 前四段尽最大努力生成
-`[数据集, harness, 模型, 任务类型]`，无法解析时写 `None`。
-`build_search_text` 依赖前述两个 stage，将 `chosen_trace`、`rejected_trace`、`agent_model`、
-`meta_json`、`dataset_type` 和 `tags` 中非空的文本按固定顺序用换行符拼接到 `search_text`；
-`tags` 按元素逐项拼接。因为 `chosen_trace` 已完整包含当前行的 `messages + response`，搜索文本
-不再重复拼接这两个原始字段。
-Claude messages normalization 不属于 serving pipeline。它应先在 landing enrichment 中完成；
-trainability 若依赖 normalized messages，必须声明对应 dependency。之后 serving pipeline 读取
-已经 enrichment 的 landing session，继续生成 `chosen_trace`、`search_text` 和 `tags`。
+### `landing_to_serving_pipeline` stage 说明
+
+- **`check_trajectory`**：检查每个 session 中最后一条 `is_session_completed = true` 的记录，
+  将其 `messages` 和 `response` 合并为最终对话。`job_id` 包含 `codex`（不区分大小写）时，
+  按 OpenAI Responses 规范校验；否则按 OpenAI Chat Completions 规范校验。校验内容包括消息结构、
+  消息角色、工具调用 ID 及工具调用与响应的配对关系。数据或格式问题记录为
+  `TrajectoryValidation` warning，检查器异常记录为 `TrajectoryCheckUnavailable` warning。
+  该 stage 的 `output_fields = ()`，始终返回空 patch；warning 不会阻断后续 stage。
+- **`build_chosen_trace`**：将 `messages` 和 `response` 写入 `chosen_trace`。
+- **`derive_job_tags`**：从 `job_id` 前四段尽最大努力生成
+  `[数据集, harness, 模型, 任务类型]`，无法解析时写入 `None`。
+- **`build_search_text`**：依赖 `build_chosen_trace` 和 `derive_job_tags`，将 `chosen_trace`、
+  `rejected_trace`、`agent_model`、`meta_json`、`dataset_type` 和 `tags` 中的非空文本按固定顺序
+  以换行符拼接到 `search_text`，其中 `tags` 按元素逐项拼接。`chosen_trace` 已包含当前行的
+  `messages` 和 `response`，因此不再重复拼接这两个原始字段。
+
+Claude messages normalization 不属于 serving pipeline，应先在 landing enrichment 中完成。
+Trainability 若依赖 normalized messages，必须声明相应的 dependency。Serving pipeline 读取
+enrichment 后的 landing session，并生成 `chosen_trace`、`search_text` 和 `tags`。
 
 如需开发、接入或调整 stage，请参见
 [`README_STAGE_DEVELOPMENT.md`](README_STAGE_DEVELOPMENT.md)。
