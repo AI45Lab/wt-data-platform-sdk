@@ -57,6 +57,32 @@ def _response_record() -> dict[str, object]:
     )
 
 
+def _assistant_message_with_phase(phase: object) -> dict[str, object]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "answer"}],
+        "phase": phase,
+    }
+
+
+def _reasoning_item() -> dict[str, object]:
+    return {
+        "type": "reasoning",
+        "summary": [],
+        "content": [
+            {
+                "type": "reasoning_text",
+                "text": "Now verify GET /files/<id> serves Content-Type same value.",
+            }
+        ],
+        "encrypted_content": None,
+        "internal_chat_message_metadata_passthrough": {
+            "turn_id": "01a25bb9-769c-7c12-9814-2bf39d488c18",
+        },
+    }
+
+
 def _assistant_with_tool_call_id(call_id: object) -> dict[str, object]:
     return {
         "role": "assistant",
@@ -278,6 +304,89 @@ def test_response_schema_errors_precede_business_errors():
     assert errors[0]["source"] == "llm-comply.schema"
     assert errors[-1]["source"] == "trajectory"
     assert "has no matching output" in errors[-1]["message"]
+
+
+def test_response_assistant_null_phase_is_accepted_without_mutation():
+    item = _assistant_message_with_phase(None)
+    original = copy.deepcopy(item)
+
+    assert _trajectory_errors([item], "response") == []
+    assert item == original
+
+
+@pytest.mark.parametrize("phase", ["commentary", "final_answer"])
+def test_response_assistant_valid_phase_is_preserved(phase):
+    item = _assistant_message_with_phase(phase)
+
+    assert _trajectory_errors([item], "response") == []
+
+
+def test_response_assistant_invalid_phase_still_fails():
+    item = _assistant_message_with_phase("invalid")
+
+    errors = _trajectory_errors([item], "response")
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input[0]"
+    assert "phase" in errors[0]["message"]
+
+
+def test_response_assistant_null_phase_does_not_skip_content_validation():
+    item = _assistant_message_with_phase(None)
+    item["content"] = 42
+
+    errors = _trajectory_errors([item], "response")
+
+    assert errors
+    assert all("phase" not in error["message"] for error in errors)
+
+
+def test_response_reasoning_text_content_is_accepted_without_mutation():
+    item = _reasoning_item()
+    original = copy.deepcopy(item)
+
+    assert _trajectory_errors([item], "response") == []
+    assert item == original
+
+
+def test_response_reasoning_text_blocks_are_still_validated():
+    item = _reasoning_item()
+    item["content"][0].pop("text")
+
+    errors = _trajectory_errors([item], "response")
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input[0].content[0]"
+    assert errors[0]["source"] == "llm-comply.schema"
+    assert "text" in errors[0]["message"]
+
+
+def test_response_reasoning_other_fields_are_still_validated():
+    item = _reasoning_item()
+    item["summary"] = "invalid"
+
+    errors = _trajectory_errors([item], "response")
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input[0]"
+    assert "summary" in errors[0]["message"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [{"type": "output_text", "text": "not reasoning"}],
+    ],
+)
+def test_response_reasoning_content_compatibility_is_narrow(content):
+    item = _reasoning_item()
+    item["content"] = content
+
+    errors = _trajectory_errors([item], "response")
+
+    assert errors
+    assert errors[0]["path"] == "input[0]"
 
 
 @pytest.mark.parametrize(

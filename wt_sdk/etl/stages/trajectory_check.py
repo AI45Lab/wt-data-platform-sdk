@@ -46,7 +46,7 @@ class CheckTrajectoryStage(ETLStage):
     """Check the last record and report issues without blocking downstream stages."""
 
     name = "check_trajectory"
-    version = "1"
+    version = "3"
     required_fields = ("id", "messages", "response", "job_id", "is_session_completed")
     output_fields = ()
     dependencies = ()
@@ -307,6 +307,17 @@ def _validate_chat(
             )
 
 
+def _is_reasoning_text_content(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(
+            isinstance(part, Mapping) and part.get("type") == "reasoning_text"
+            for part in value
+        )
+    )
+
+
 def _validate_response(
     items: list[Any],
     spec: Any,
@@ -344,7 +355,27 @@ def _validate_response(
                 _issue(f"{path}.{field}", f"unsupported input item {field} {value!r}", "trajectory")
             )
         else:
-            _add_schema_errors(spec, item, schema_name, path, errors)
+            schema_item = item
+            if item_type == "reasoning" and _is_reasoning_text_content(item.get("content")):
+                for content_index, content_part in enumerate(item["content"]):
+                    _add_schema_errors(
+                        spec,
+                        content_part,
+                        "ReasoningTextContent",
+                        f"{path}.content[{content_index}]",
+                        errors,
+                    )
+                schema_item = {**item, "content": None}
+            if (
+                item_type == "message"
+                and item.get("role") == "assistant"
+                and "phase" in item
+                and item["phase"] is None
+            ):
+                schema_item = {
+                    key: value for key, value in schema_item.items() if key != "phase"
+                }
+            _add_schema_errors(spec, schema_item, schema_name, path, errors)
 
         # Calls and their outputs may arrive in parallel batches, so pending
         # calls only expire when an unrelated item type starts a new turn.
