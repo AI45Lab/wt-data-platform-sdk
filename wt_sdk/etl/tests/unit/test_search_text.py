@@ -29,6 +29,10 @@ def test_search_text_joins_configured_fields_in_stable_order():
         agent_model="model needle",
         meta_json='{"source":"meta needle"}',
         dataset_type="dataset needle",
+        eval="eval needle",
+        role="role needle",
+        dataset="dataset metadata needle",
+        analysis="analysis needle",
         tags=["tag needle one", "tag needle two"],
     )
 
@@ -43,6 +47,10 @@ def test_search_text_joins_configured_fields_in_stable_order():
                     row["agent_model"],
                     row["meta_json"],
                     row["dataset_type"],
+                    row["eval"],
+                    row["role"],
+                    row["dataset"],
+                    row["analysis"],
                     *row["tags"],
                 ]
             )
