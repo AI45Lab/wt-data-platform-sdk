@@ -30,6 +30,14 @@ _NORMALIZED_CURRENT_DATE = "<normalized-current-date>"
 # ``cch=<value>;`` field, so otherwise identical system prompts never match.
 # The field and its leading inline whitespace are removed before fingerprinting.
 _HARNESS_CCH_PATTERN = re.compile(r"[ \t]*\bcch=[^;\s]*;?")
+# Harness-injected standalone ``<total_tokens>...</total_tokens>`` system
+# messages act as per-turn counters and can shift position when a retry prompt
+# is inserted before them. Ignore them during fingerprinting without modifying
+# persisted ``messages``.
+_HARNESS_TOTAL_TOKENS_MESSAGE_PATTERN = re.compile(
+    r"^\s*<total_tokens>(?:(?!</total_tokens>).)*</total_tokens>\s*$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
 
 class UpdateIsTrainableStage(ETLStage):
@@ -42,8 +50,10 @@ class UpdateIsTrainableStage(ETLStage):
     append-only chains with canonical message-prefix matching: equivalent user
     text represented as either a string or one text content block is normalized
     before matching, the date in Claude Code's harness-managed ``currentDate``
-    reminder is replaced by a stable placeholder, and every per-request
-    ``cch=<value>`` field (from Claude Code's billing header) is removed. Each
+    reminder is replaced by a stable placeholder, every per-request
+    ``cch=<value>`` field (from Claude Code's billing header) is removed, and
+    standalone ``<total_tokens>...</total_tokens>`` system messages are ignored
+    during fingerprinting without modifying persisted ``messages``. Each
     chain tail contains the complete messages of one
     structurally separated trajectory. A later strict prefix of an active chain
     tail is treated as a retry reset, so the abandoned longer row is not a
@@ -51,13 +61,14 @@ class UpdateIsTrainableStage(ETLStage):
     than append operations. Chains shorter than
     ``MIN_SIDE_CHAIN_LENGTH`` records are not trainable, including when the session
     contains only one chain. Filtering error rows does not prevent the remaining rows from being
-    processed. Apart from masking the harness-managed date and ``cch`` values,
+    processed. Apart from masking the harness-managed date and ``cch`` values
+    and ignoring standalone ``<total_tokens>`` system messages during matching,
     this stage assigns no semantic meaning to message contents and copies the
     completion record's non-null ``reward`` to every selected row.
     """
 
     name = "update_is_trainable"
-    version = "11"
+    version = "12"
     required_fields = (
         "id",
         "step_id",
@@ -298,7 +309,9 @@ def _system_message_fingerprints(messages: Sequence[Any]) -> list[str]:
     return [
         _fingerprint_message(message)
         for message in messages
-        if isinstance(message, Mapping) and message.get("role") == "system"
+        if isinstance(message, Mapping)
+        and message.get("role") == "system"
+        and not _is_total_tokens_message(message)
     ]
 
 
@@ -532,7 +545,30 @@ def _fingerprint_message(message: Any) -> str:
 
 
 def _fingerprint_messages(messages: Sequence[Any]) -> list[str]:
-    return [_fingerprint_message(message) for message in messages]
+    return [
+        _fingerprint_message(message)
+        for message in messages
+        if not _is_total_tokens_message(message)
+    ]
+
+
+def _is_total_tokens_message(message: Any) -> bool:
+    """Return whether a message is a standalone ``<total_tokens>`` system note."""
+
+    if not isinstance(message, Mapping) or message.get("role") != "system":
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(_HARNESS_TOTAL_TOKENS_MESSAGE_PATTERN.match(content))
+    if isinstance(content, list) and len(content) == 1:
+        item = content[0]
+        if (
+            isinstance(item, Mapping)
+            and item.get("type") == "text"
+            and isinstance(item.get("text"), str)
+        ):
+            return bool(_HARNESS_TOTAL_TOKENS_MESSAGE_PATTERN.match(item["text"]))
+    return False
 
 
 def _normalize_message(message: Any) -> Any:

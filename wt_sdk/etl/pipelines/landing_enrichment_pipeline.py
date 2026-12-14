@@ -10,7 +10,7 @@ def build_pipeline() -> PipelineDefinition:
 
     return PipelineDefinition(
         name="landing_enrichment_pipeline",
-        version="7",
+        version="8",
         mode=PipelineMode.LANDING,
         stages=(UpdateIsTrainableStage(), FreeCotStage()),
     )
