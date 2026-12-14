@@ -898,9 +898,17 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
             assert job_ids == {"job-a"}
             return {"job-a": 2}
 
-    def update_stats(client, session_keys):
+    def update_stats(
+        client,
+        session_keys,
+        *,
+        landing_page_size,
+        landing_id_page_size,
+    ):
         assert isinstance(client, FakeClient)
         captured["session_keys"] = session_keys
+        captured["landing_page_size"] = landing_page_size
+        captured["landing_id_page_size"] = landing_id_page_size
         if stats_error is not None:
             raise stats_error
         return stats_result
@@ -921,6 +929,10 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
             "job-a",
             "--session-id",
             "session-1",
+            "--stats-landing-page-size",
+            "200",
+            "--stats-landing-id-page-size",
+            "2000",
             "--confirm-production",
             "--report-dir",
             str(tmp_path),
@@ -929,6 +941,8 @@ def test_production_serving_updates_trajectory_stats_and_reports_failure(
 
     assert run_module.main() == (1 if stats_error else 0)
     assert captured["session_keys"] is delivered_sessions
+    assert captured["landing_page_size"] == 200
+    assert captured["landing_id_page_size"] == 2000
     payload = json.loads(capsys.readouterr().out)[0]
     assert payload["trajectory_stats"] == (None if stats_error else stats_result)
     if stats_error:
@@ -959,8 +973,21 @@ def test_trajectory_stats_update_separates_session_and_category_phases(monkeypat
             events.append(("read-categories", keys))
             return {category}
 
-        def update_session_metrics(self, session_keys):
-            events.append(("sessions", list(session_keys)))
+        def update_session_metrics(
+            self,
+            session_keys,
+            *,
+            landing_page_size,
+            landing_id_page_size,
+        ):
+            events.append(
+                (
+                    "sessions",
+                    list(session_keys),
+                    landing_page_size,
+                    landing_id_page_size,
+                )
+            )
             return 1
 
         def update_categories(self, category_keys):
@@ -979,11 +1006,13 @@ def test_trajectory_stats_update_separates_session_and_category_phases(monkeypat
     result = run_module._run_trajectory_stats_update(
         object(),
         {SessionKey("job-a", "s1")},
+        landing_page_size=200,
+        landing_id_page_size=2000,
     )
 
     assert events == [
         ("read-categories", [("job-a", "s1")]),
-        ("sessions", [("job-a", "s1")]),
+        ("sessions", [("job-a", "s1")], 200, 2000),
         ("read-categories", [("job-a", "s1")]),
         ("categories", [category]),
     ]
@@ -1000,6 +1029,26 @@ def test_parser_defaults_chunk_size_to_50():
     )
 
     assert args.chunk_size == 50
+
+
+def test_parser_stats_landing_page_size_defaults_and_explicit_values():
+    parser = run_module.build_parser()
+    defaults = parser.parse_args(["--pipeline", "landing_enrichment_pipeline"])
+    explicit = parser.parse_args(
+        [
+            "--pipeline",
+            "landing_enrichment_pipeline",
+            "--stats-landing-page-size",
+            "200",
+            "--stats-landing-id-page-size",
+            "2000",
+        ]
+    )
+
+    assert defaults.stats_landing_page_size == 100
+    assert defaults.stats_landing_id_page_size == 1000
+    assert explicit.stats_landing_page_size == 200
+    assert explicit.stats_landing_id_page_size == 2000
 
 
 def test_whole_job_mode_dispatches_to_chunk_parent_without_normal_client(
@@ -1038,6 +1087,10 @@ def test_whole_job_mode_dispatches_to_chunk_parent_without_normal_client(
             "10",
             "--sink-batch-size",
             "20",
+            "--stats-landing-page-size",
+            "200",
+            "--stats-landing-id-page-size",
+            "2000",
             "--report-dir",
             str(tmp_path),
         ],
@@ -1049,6 +1102,8 @@ def test_whole_job_mode_dispatches_to_chunk_parent_without_normal_client(
     assert captured["chunk_size"] == 20
     assert captured["session_batch_size"] == 10
     assert captured["sink_batch_size"] == 20
+    assert captured["stats_landing_page_size"] == 200
+    assert captured["stats_landing_id_page_size"] == 2000
 
 
 @pytest.mark.parametrize("chunk_size", ["0", "-1"])
@@ -1073,6 +1128,44 @@ def test_invalid_chunk_size_is_rejected_before_client_creation(monkeypatch, chun
     )
 
     with pytest.raises(SystemExit, match="--chunk-size must be positive"):
+        run_module.main()
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--stats-landing-page-size", "--stats-landing-id-page-size"],
+)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_invalid_stats_page_size_is_rejected_before_client_or_child_startup(
+    monkeypatch,
+    option,
+    value,
+):
+    monkeypatch.setattr(
+        run_module,
+        "WTGatewayClient",
+        lambda *args, **kwargs: pytest.fail("client must not be created"),
+    )
+    monkeypatch.setattr(
+        chunked_runner,
+        "run_chunked_pipelines",
+        lambda *args, **kwargs: pytest.fail("chunk parent must not start"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py",
+            "--pipeline",
+            "landing_enrichment_pipeline",
+            "--job-id",
+            "job-a",
+            option,
+            value,
+        ],
+    )
+
+    with pytest.raises(SystemExit, match=f"{option} must be positive"):
         run_module.main()
 
 
@@ -1192,9 +1285,17 @@ def test_session_stats_worker_writes_only_session_metrics(
             assert isinstance(client, FakeClient)
             assert isinstance(store, FakeStore)
 
-        def update_session_metrics(self, session_keys):
+        def update_session_metrics(
+            self,
+            session_keys,
+            *,
+            landing_page_size,
+            landing_id_page_size,
+        ):
             keys = list(session_keys)
-            events.append(("sessions", keys))
+            events.append(
+                ("sessions", keys, landing_page_size, landing_id_page_size)
+            )
             if stats_error is not None:
                 raise stats_error
             return len(keys)
@@ -1218,6 +1319,10 @@ def test_session_stats_worker_writes_only_session_metrics(
             "s2",
             "s1",
             "s1",
+            "--landing-page-size",
+            "200",
+            "--landing-id-page-size",
+            "2000",
             "--confirm-production",
             "--report-dir",
             str(tmp_path),
@@ -1226,7 +1331,12 @@ def test_session_stats_worker_writes_only_session_metrics(
 
     assert session_stats_worker.main() == (1 if stats_error else 0)
     payload = json.loads(capsys.readouterr().out)
-    assert events[0] == ("sessions", [("job-a", "s1"), ("job-a", "s2")])
+    assert events[0] == (
+        "sessions",
+        [("job-a", "s1"), ("job-a", "s2")],
+        200,
+        2000,
+    )
     assert set(events[1:]) == {"store_closed", "client_closed"}
     assert payload["session_ids"] == ["s1", "s2"]
     assert payload["status"] == ("FAILED" if stats_error else "SUCCEEDED")
@@ -1235,6 +1345,41 @@ def test_session_stats_worker_writes_only_session_metrics(
         assert "stats unavailable" in payload["error"]
     report = json.loads((tmp_path / Path(payload["report_path"]).name).read_text())
     assert report == payload
+
+
+@pytest.mark.parametrize("option", ["--landing-page-size", "--landing-id-page-size"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_session_stats_worker_rejects_nonpositive_pages_before_client_creation(
+    monkeypatch,
+    option,
+    value,
+):
+    monkeypatch.setattr(
+        session_stats_worker,
+        "WTGatewayClient",
+        lambda *args, **kwargs: pytest.fail("client must not be created"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "session_stats_worker.py",
+            "--profile",
+            "production",
+            "--job-id",
+            "job-a",
+            "--session-id",
+            "s1",
+            "--report-dir",
+            "unused",
+            "--confirm-production",
+            option,
+            value,
+        ],
+    )
+
+    with pytest.raises(SystemExit, match=f"{option} must be positive"):
+        session_stats_worker.main()
 
 
 def test_session_stats_worker_requires_confirmation_before_client_creation(monkeypatch):

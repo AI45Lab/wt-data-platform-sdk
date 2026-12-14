@@ -586,6 +586,8 @@ def _session_stats_child_argv(
     table_config: TableConfig,
     confirm_production: bool,
     attempt_report_dir: Path,
+    stats_landing_page_size: int,
+    stats_landing_id_page_size: int,
 ) -> list[str]:
     argv = [
         sys.executable,
@@ -603,6 +605,10 @@ def _session_stats_child_argv(
         *chunk["session_ids"],
         "--report-dir",
         str(attempt_report_dir),
+        "--landing-page-size",
+        str(stats_landing_page_size),
+        "--landing-id-page-size",
+        str(stats_landing_id_page_size),
     ]
     if confirm_production:
         argv.append("--confirm-production")
@@ -1461,6 +1467,8 @@ def _run_trajectory_stats_phase(
     trainability_policy: TrainabilityPolicy,
     session_batch_size: int,
     sink_batch_size: int,
+    stats_landing_page_size: int,
+    stats_landing_id_page_size: int,
     confirm_production: bool,
     report_dir: Path,
     rss_sample_interval_seconds: float,
@@ -1566,6 +1574,8 @@ def _run_trajectory_stats_phase(
                 chunk,
                 table_config=table_config,
                 confirm_production=confirm_production,
+                stats_landing_page_size=stats_landing_page_size,
+                stats_landing_id_page_size=stats_landing_id_page_size,
             ),
             report_reader=partial(_read_session_stats_report, chunk=chunk),
             attempt_namespace="session_stats_chunks",
@@ -1628,6 +1638,8 @@ def _run_pipeline(
     trainability_policy: TrainabilityPolicy,
     session_batch_size: int,
     sink_batch_size: int,
+    stats_landing_page_size: int,
+    stats_landing_id_page_size: int,
     dry_run: bool,
     confirm_production: bool,
     report_dir: Path,
@@ -1730,6 +1742,8 @@ def _run_pipeline(
             trainability_policy=trainability_policy,
             session_batch_size=session_batch_size,
             sink_batch_size=sink_batch_size,
+            stats_landing_page_size=stats_landing_page_size,
+            stats_landing_id_page_size=stats_landing_id_page_size,
             confirm_production=confirm_production,
             report_dir=report_dir,
             rss_sample_interval_seconds=rss_sample_interval_seconds,
@@ -1769,6 +1783,8 @@ def run_chunked_pipelines(
     sink_batch_size: int,
     report_dir: str,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    stats_landing_page_size: int = 100,
+    stats_landing_id_page_size: int = 1000,
     dry_run: bool = False,
     confirm_production: bool = False,
     rss_sample_interval_seconds: float = 5.0,
@@ -1777,6 +1793,10 @@ def run_chunked_pipelines(
 
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
+    if stats_landing_page_size <= 0:
+        raise ValueError("stats_landing_page_size must be positive")
+    if stats_landing_id_page_size <= 0:
+        raise ValueError("stats_landing_id_page_size must be positive")
     if rss_sample_interval_seconds <= 0:
         raise ValueError("rss_sample_interval_seconds must be positive")
     report_path = Path(report_dir).expanduser().resolve()
@@ -1801,6 +1821,8 @@ def run_chunked_pipelines(
                     trainability_policy=trainability_policy,
                     session_batch_size=session_batch_size,
                     sink_batch_size=sink_batch_size,
+                    stats_landing_page_size=stats_landing_page_size,
+                    stats_landing_id_page_size=stats_landing_id_page_size,
                     dry_run=dry_run,
                     confirm_production=confirm_production,
                     report_dir=report_path,

@@ -236,12 +236,13 @@ landing 和 serving 的 `messages`、`response`、`chosen_trace`、
 | 字段 | 单位 | 含义 |
 | --- | --- | --- |
 | `created_at` | 保持调用方现有单位 | 原始轨迹创建时间，写入后不可修改。 |
-| `source_updated_at` | Unix epoch 毫秒 | 可能影响 ETL/serving 结果的 source 最后实质变化时间；model 自动初始化，landing update 默认刷新。 |
+| `source_updated_at` | Unix epoch 毫秒 | 可能影响 ETL/serving 结果的 source 最后实质变化时间；landing ingest/upsert/update 默认在实际写入时刷新。 |
 | `serving_updated_at` | Unix epoch 毫秒 | serving 最后一次成功 ingest/upsert 的发布时间；landing 中始终为 null。 |
 
-回放或迁移时调用方可以显式提供 `source_updated_at`，否则
-`LandingRecord`/`ServingRecord` 会自动初始化。serving 写入保留该 source 时间，
-并在内部副本上生成新的 `serving_updated_at`，不会修改调用方传入的 model。
+Landing ingest/upsert 默认在内部副本上刷新 `source_updated_at`，不会修改调用方
+传入的 model。历史回放、迁移或同一次业务变更的精确重试可以传
+`touch_source_updated_at=False` 保留原值。serving 写入保留该 source 时间，
+并在内部副本上生成新的 `serving_updated_at`。
 
 ### 2. 消费已完成事件
 
@@ -495,8 +496,8 @@ bucket；SDK 不再自行构造或 pin dldb wrapper。这不会缓存查询结�
 
 | 方法 | 用途 |
 | --- | --- |
-| `ingest_landing(record)` | 写入一条 `LandingRecord`。 |
-| `ingest_landing_batch(records)` | 写入记录列表或 `LandingRecordBatch`。 |
+| `ingest_landing(record, *, touch_source_updated_at=True)` | 写入一条 `LandingRecord`，默认刷新 `source_updated_at`。 |
+| `ingest_landing_batch(records, *, touch_source_updated_at=True)` | 写入记录列表或 `LandingRecordBatch`，同批使用同一个写入时间戳。 |
 | `query_data(filter_query, ..., table=None, exclude_none=True, deserialize_json=False)` | 默认查询 landing，也可查询指定表；始终返回 `List[dict]`。 |
 | `update_landing(filter_query, updates, ..., touch_source_updated_at=True)` | patch 匹配记录并默认刷新 `source_updated_at`；SDK 时间字段以及 `id`、`created_at`、`job_id` 均受保护。 |
 | `count_landing(partition=None)` | 统计行数，可选指定原始 `sub_job_id` 值或 hash bucket。 |
@@ -535,7 +536,7 @@ with WTGatewayClient() as client:
 | 方法 | 用途 |
 | --- | --- |
 | `ingest_serving(record)` / `ingest_serving_batch(records)` | append 写入 serving，并刷新 `serving_updated_at`。 |
-| `upsert_landing(record, *, match_columns=None, insert_missing=True)` / `upsert_landing_batch(records, *, match_columns=None, insert_missing=True)` | 默认通过 dldb upsert 完整 landing 行；传 `insert_missing=False` 时只 patch 已提供字段，忽略不存在的 ID；默认按 `job_id` + `id` 匹配。 |
+| `upsert_landing(record, *, match_columns=None, insert_missing=True, touch_source_updated_at=True)` / `upsert_landing_batch(records, *, match_columns=None, insert_missing=True, touch_source_updated_at=True)` | 默认通过 dldb upsert 完整 landing 行并刷新 `source_updated_at`；传 `insert_missing=False` 时只 patch 已提供字段，忽略不存在的 ID；默认按 `job_id` + `id` 匹配。 |
 | `upsert_serving(record, *, match_columns=None, insert_missing=True)` / `upsert_serving_batch(records, *, match_columns=None, insert_missing=True)` | 默认通过 dldb 匹配键发布完整 ETL 记录（默认 `job_id` + `id`），保留 `source_updated_at` 并刷新 `serving_updated_at`；传 `insert_missing=False` 时只 patch 已提供字段并忽略不存在的匹配键。 |
 | `query_data(filter_query, ..., table=serving_table, exclude_none=True, deserialize_json=False)` | 使用相同的过滤和 HASH 剪枝行为查询 serving；始终返回 `List[dict]`。 |
 | `count_serving(partition=None)` / `delete_serving(filter_query)` | 对 serving 数据执行统计或删除。 |

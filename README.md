@@ -246,13 +246,14 @@ payload JSON into serving.
 | Field | Unit | Meaning |
 | --- | --- | --- |
 | `created_at` | Existing caller-defined unit | Original trajectory creation time; immutable after ingestion. |
-| `source_updated_at` | Unix epoch milliseconds | Last substantive source change that may affect ETL/serving output. Automatically initialized and refreshed by landing updates. |
+| `source_updated_at` | Unix epoch milliseconds | Last substantive source change that may affect ETL/serving output. Refreshed at write time by landing ingest/upsert/update by default. |
 | `serving_updated_at` | Unix epoch milliseconds | Last successful serving ingest/upsert publication. Always null in landing. |
 
-Callers may provide `source_updated_at` when replaying or migrating records;
-otherwise `LandingRecord`/`ServingRecord` initializes it. Serving writes preserve
-that source value and stamp a fresh `serving_updated_at` on an internal copy, so
-the caller's model is not mutated.
+Landing ingest/upsert stamps `source_updated_at` on an internal copy by default,
+without mutating the caller's model. Replay, migration, or an exact retry of the
+same business change can pass `touch_source_updated_at=False` to preserve the
+supplied value. Serving writes preserve that source value and stamp a fresh
+`serving_updated_at` on an internal copy.
 
 ### 2. Consume Completed Events
 
@@ -531,9 +532,9 @@ mutates the logical catalog through `client.session_for(table_name)` must call
 
 | Method | Purpose |
 | --- | --- |
-| ingest_landing(record) | Write one LandingRecord. |
-| ingest_landing_batch(records) | Write a list of records or LandingRecordBatch. |
-| upsert_landing(record, *, match_columns=None, insert_missing=True) / upsert_landing_batch(records, *, match_columns=None, insert_missing=True) | Complete landing upsert by default; with `insert_missing=False`, patch only supplied fields on existing rows and ignore missing IDs. Defaults to `job_id` + `id` matching. |
+| ingest_landing(record, *, touch_source_updated_at=True) | Write one LandingRecord and refresh `source_updated_at` by default. |
+| ingest_landing_batch(records, *, touch_source_updated_at=True) | Write a list or LandingRecordBatch with one batch write timestamp. |
+| upsert_landing(record, *, match_columns=None, insert_missing=True, touch_source_updated_at=True) / upsert_landing_batch(records, *, match_columns=None, insert_missing=True, touch_source_updated_at=True) | Complete landing upsert by default; with `insert_missing=False`, patch only supplied fields on existing rows and ignore missing IDs. Defaults to `job_id` + `id` matching and refreshes `source_updated_at`. |
 | query_data(filter_query, ..., table=None, exclude_none=True, deserialize_json=False) | Query landing by default, or a named table; always return `List[dict]`. |
 | update_landing(filter_query, updates, ..., touch_source_updated_at=True) | Patch matching rows and refresh `source_updated_at` by default. SDK timestamps, `id`, `created_at`, and `job_id` are protected. |
 | count_landing(partition=None) | Count rows, optionally in one raw sub_job_id value or hash bucket. |

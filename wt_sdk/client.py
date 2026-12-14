@@ -569,7 +569,9 @@ class WTGatewayClient:
     def _ingest(
         self,
         table: str,
-        record_or_batch: Union[LandingRecord, ServingRecord, List, LandingRecordBatch, ServingRecordBatch]
+        record_or_batch: Union[LandingRecord, ServingRecord, List, LandingRecordBatch, ServingRecordBatch],
+        *,
+        touch_source_updated_at: bool = True,
     ) -> None:
         from wt_sdk.utils import landing_record_to_arrow, landing_batch_to_arrow, serving_record_to_arrow, serving_batch_to_arrow
         from wt_sdk.core.schemas import LANDING_SCHEMA, SERVING_SCHEMA
@@ -584,7 +586,10 @@ class WTGatewayClient:
         self._validate_shard_bindings(record_or_batch, operation=f"{table} ingest")
 
         if table == "landing":
-            record_or_batch = self._without_serving_publish_time(record_or_batch)
+            record_or_batch = self._prepare_landing_write(
+                record_or_batch,
+                touch_source_updated_at=touch_source_updated_at,
+            )
         else:
             record_or_batch = self._with_serving_publish_time(record_or_batch)
 
@@ -643,6 +648,34 @@ class WTGatewayClient:
                 records=[landing_copy(record) for record in record_or_batch.records]
             )
         return landing_copy(record_or_batch)
+
+    def _prepare_landing_write(
+        self,
+        record_or_batch: Union[LandingRecord, List[LandingRecord], LandingRecordBatch],
+        *,
+        touch_source_updated_at: bool = True,
+    ) -> Union[LandingRecord, List[LandingRecord], LandingRecordBatch]:
+        """Stamp one write time on internal copies without mutating caller records."""
+        if type(touch_source_updated_at) is not bool:
+            raise TypeError("touch_source_updated_at must be a bool")
+        if not touch_source_updated_at:
+            return self._without_serving_publish_time(record_or_batch)
+
+        source_updated_at = sdk_time.now_ms()
+
+        def stamped(record: LandingRecord) -> LandingRecord:
+            return record.model_copy(update={
+                "source_updated_at": source_updated_at,
+                "serving_updated_at": None,
+            })
+
+        if isinstance(record_or_batch, list):
+            return [stamped(record) for record in record_or_batch]
+        if isinstance(record_or_batch, LandingRecordBatch):
+            return LandingRecordBatch(
+                records=[stamped(record) for record in record_or_batch.records]
+            )
+        return stamped(record_or_batch)
 
     def _with_serving_publish_time(
         self,
@@ -885,6 +918,7 @@ class WTGatewayClient:
         *,
         match_columns: Optional[Sequence[str]],
         insert_missing: bool = True,
+        touch_source_updated_at: bool = True,
     ) -> None:
         """Upsert rows through dldb using caller-selected match keys.
 
@@ -926,7 +960,10 @@ class WTGatewayClient:
         )
 
         if table == "landing":
-            normalized_records = self._without_serving_publish_time(source_records)
+            normalized_records = self._prepare_landing_write(
+                source_records,
+                touch_source_updated_at=touch_source_updated_at,
+            )
             batch = LandingRecordBatch(records=normalized_records)
             to_arrow = landing_batch_to_arrow
         else:
@@ -1198,14 +1235,29 @@ class WTGatewayClient:
 
     # ==================== Landing Table Operations ====================
 
-    def ingest_landing(self, record: LandingRecord) -> None:
-        self._ingest("landing", record)
+    def ingest_landing(
+        self,
+        record: LandingRecord,
+        *,
+        touch_source_updated_at: bool = True,
+    ) -> None:
+        self._ingest(
+            "landing",
+            record,
+            touch_source_updated_at=touch_source_updated_at,
+        )
 
     def ingest_landing_batch(
         self,
-        records: Union[List[LandingRecord], LandingRecordBatch]
+        records: Union[List[LandingRecord], LandingRecordBatch],
+        *,
+        touch_source_updated_at: bool = True,
     ) -> None:
-        self._ingest("landing", records)
+        self._ingest(
+            "landing",
+            records,
+            touch_source_updated_at=touch_source_updated_at,
+        )
 
     def upsert_landing(
         self,
@@ -1213,6 +1265,7 @@ class WTGatewayClient:
         *,
         match_columns: Optional[Sequence[str]] = None,
         insert_missing: bool = True,
+        touch_source_updated_at: bool = True,
     ) -> None:
         """Upsert one complete landing row through dldb.
 
@@ -1225,14 +1278,17 @@ class WTGatewayClient:
         reading or rewriting wide payload columns such as ``messages``),
         unmatched rows are ignored instead of inserted, and no new HASH
         buckets are created.  ``created_at``, ``dt`` and ``serving_updated_at``
-        are never written; ``source_updated_at`` is always refreshed.  All
-        records in one batch must provide the same set of fields.
+        are never written. ``source_updated_at`` is refreshed at write time by
+        default; pass ``touch_source_updated_at=False`` only when preserving a
+        historical timestamp or replaying the same business change. All records
+        in one batch must provide the same set of fields.
         """
         self._upsert_batch(
             "landing",
             [record],
             match_columns=match_columns,
             insert_missing=insert_missing,
+            touch_source_updated_at=touch_source_updated_at,
         )
 
     def upsert_landing_batch(
@@ -1241,6 +1297,7 @@ class WTGatewayClient:
         *,
         match_columns: Optional[Sequence[str]] = None,
         insert_missing: bool = True,
+        touch_source_updated_at: bool = True,
     ) -> None:
         """Upsert complete landing rows using caller-selected match columns.
 
@@ -1252,6 +1309,7 @@ class WTGatewayClient:
             records,
             match_columns=match_columns,
             insert_missing=insert_missing,
+            touch_source_updated_at=touch_source_updated_at,
         )
 
     def query_data(
