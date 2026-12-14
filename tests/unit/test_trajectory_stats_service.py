@@ -137,9 +137,32 @@ class FakeStore:
         self.session_writes = []
         self.category_writes = []
         self.category_deletes = []
+        self.session_reads = 0
+        self.session_scoped_reads = []
+        self.category_scoped_reads = []
 
     def list_session_rows(self):
+        self.session_reads += 1
         return list(self.session_rows)
+
+    def list_session_rows_for_sessions(self, keys):
+        selected = set(keys)
+        self.session_scoped_reads.append(selected)
+        return [
+            row
+            for row in self.session_rows
+            if (row.get("job_id"), row.get("session_id")) in selected
+        ]
+
+    def list_session_rows_for_categories(self, keys):
+        selected = set(keys)
+        self.category_scoped_reads.append(selected)
+        return [
+            row
+            for row in self.session_rows
+            if tuple(row.get(column) for column in CATEGORY_TRAJECTORY_STATS_UPSERT_KEYS)
+            in selected
+        ]
 
     def list_category_rows(self):
         return list(self.category_rows)
@@ -147,6 +170,13 @@ class FakeStore:
     def upsert_session_rows(self, rows):
         materialized = list(rows)
         self.session_writes.append(materialized)
+        by_key = {
+            (row["job_id"], row["session_id"]): row for row in self.session_rows
+        }
+        by_key.update(
+            {(row["job_id"], row["session_id"]): row for row in materialized}
+        )
+        self.session_rows = list(by_key.values())
         return len(materialized)
 
     def upsert_category_rows(self, rows):
@@ -191,7 +221,7 @@ def test_update_sessions_combines_split_shards_and_recomputes_whole_category():
     assert "sub_job_id" not in query["filter_query"]
     assert query["partition"] == shards[0]
     assert query["columns"] == ["id"]
-    assert query["limit"] == 100
+    assert query["limit"] == 1000
     assert query["order_by"] == "id"
     assert query["checkout_latest"] is True
     assert client.queries[1]["columns"][0] == "id"
@@ -205,6 +235,60 @@ def test_update_sessions_combines_split_shards_and_recomputes_whole_category():
     assert category["total_tokens_mean"] == 20.0
     assert category["total_tokens_median"] == 20.0
     assert category["total_steps_max"] == 2
+
+
+def test_update_sessions_recomputes_only_affected_category_across_all_jobs():
+    same_category_job = f"{JOB_ID}#002"
+    unrelated_job = JOB_ID.replace("cybergym", "other")
+    same_category = stored_session(same_category_job, "other", 30)
+    unrelated = stored_session(unrelated_job, "unrelated", 1000)
+    store = FakeStore(
+        session_rows=[same_category, unrelated],
+        category_rows=[
+            {
+                "dataset": "stale",
+                "harness": "stale",
+                "model": "stale",
+                "task_type": "stale",
+                "level": "",
+            }
+        ],
+    )
+    client = FakeClient(landing_rows=[landing_row(JOB_ID, "s1", 1, 10)])
+    service = TrajectoryStatsService(client, store)
+
+    result = service.update_sessions(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+    )
+
+    expected_key = ("cybergym", "claudecode", "glm-5.3", "挖掘", "level1")
+    assert store.session_reads == 0
+    assert store.session_scoped_reads == [{(JOB_ID, "s1")}]
+    assert store.category_scoped_reads == [{expected_key}]
+    assert result.categories_upserted == 1
+    assert result.categories_deleted == 0
+    category = store.category_writes[0][0]
+    assert category["delivered_session_count"] == 2
+    assert category["total_tokens_mean"] == 20.0
+    assert store.category_deletes == []
+
+
+def test_update_session_metrics_does_not_read_or_update_categories():
+    client = FakeClient(landing_rows=[landing_row(JOB_ID, "s1", 1, 10)])
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    updated = service.update_session_metrics(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+    )
+
+    assert updated == 1
+    assert store.session_reads == 0
+    assert store.session_writes[0][0]["total_tokens"] == 10
+    assert store.category_writes == []
+    assert store.category_deletes == []
 
 
 def test_update_sessions_reads_tokens_info_and_prefers_it_over_legacy_usage():
@@ -238,6 +322,7 @@ def test_update_sessions_paginates_each_shard_with_bounded_id_payload_pages():
         [(JOB_ID, "s1"), (JOB_ID, "s2")],
         updated_at_ms=UPDATED_AT_MS,
         landing_page_size=2,
+        landing_id_page_size=2,
     )
 
     assert result.sessions_updated == 2
@@ -267,6 +352,48 @@ def test_update_sessions_paginates_each_shard_with_bounded_id_payload_pages():
     assert all(query["checkout_latest"] is False for query in client.queries[1:])
 
 
+@pytest.mark.parametrize("row_count", [8, 10])
+def test_update_sessions_uses_larger_id_pages_with_bounded_payload_chunks(row_count):
+    rows = [
+        dict(landing_row(JOB_ID, "s1", step, step), id=f"r-{step:02d}")
+        for step in range(1, row_count + 1)
+    ]
+    client = FakeClient(landing_rows=rows)
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    result = service.update_sessions(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+        landing_page_size=2,
+        landing_id_page_size=4,
+    )
+
+    assert result.sessions_updated == 1
+    computed = store.session_writes[0][0]
+    assert computed["total_tokens"] == sum(range(1, row_count + 1))
+    assert computed["total_steps"] == row_count
+
+    id_queries = [query for query in client.queries if query["columns"] == ["id"]]
+    payload_queries = [query for query in client.queries if query["columns"] != ["id"]]
+    assert len(id_queries) == 3
+    assert len(payload_queries) == (row_count + 1) // 2
+    assert all(query["limit"] == 4 for query in id_queries)
+    assert all(query["limit"] == 2 for query in payload_queries)
+    assert all(query["order_by"] == "id" for query in id_queries)
+    assert all(query["order_by"] is None for query in payload_queries)
+    assert "id >" not in id_queries[0]["filter_query"]
+    assert "id > 'r-04'" in id_queries[1]["filter_query"]
+    assert "id > 'r-08'" in id_queries[2]["filter_query"]
+
+    expected_ids = [f"r-{step:02d}" for step in range(1, row_count + 1)]
+    for offset, query in zip(range(0, row_count, 2), payload_queries):
+        expected = ", ".join(f"'{row_id}'" for row_id in expected_ids[offset : offset + 2])
+        assert f"id IN ({expected})" in query["filter_query"]
+    assert client.queries[0]["checkout_latest"] is True
+    assert all(query["checkout_latest"] is False for query in client.queries[1:])
+
+
 def test_update_sessions_does_not_write_partial_results_when_later_page_fails():
     rows = [
         landing_row(JOB_ID, "s1", 1, 10),
@@ -277,9 +404,39 @@ def test_update_sessions_does_not_write_partial_results_when_later_page_fails():
     service = TrajectoryStatsService(client, store)
 
     with pytest.raises(RuntimeError, match="landing unavailable"):
-        service.update_sessions([(JOB_ID, "s1")], landing_page_size=1)
+        service.update_sessions(
+            [(JOB_ID, "s1")],
+            landing_page_size=1,
+            landing_id_page_size=1,
+        )
 
     assert len(client.queries) == 3
+    assert store.session_writes == []
+    assert store.category_writes == []
+    assert store.category_deletes == []
+
+
+def test_update_sessions_does_not_write_when_inner_payload_chunk_fails():
+    rows = [
+        dict(landing_row(JOB_ID, "s1", step, step), id=f"r-{step:02d}")
+        for step in range(1, 5)
+    ]
+    client = FakeClient(landing_rows=rows, fail_on_landing_query=3)
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+
+    with pytest.raises(RuntimeError, match="landing unavailable"):
+        service.update_sessions(
+            [(JOB_ID, "s1")],
+            landing_page_size=2,
+            landing_id_page_size=4,
+        )
+
+    assert [query["columns"] == ["id"] for query in client.queries] == [
+        True,
+        False,
+        False,
+    ]
     assert store.session_writes == []
     assert store.category_writes == []
     assert store.category_deletes == []
@@ -414,3 +571,12 @@ def test_empty_update_and_nonproduction_writes_fail_closed():
 
     with pytest.raises(ValueError, match="production profile"):
         TrajectoryStatsService(FakeClient(profile="test"), FakeStore())
+
+
+@pytest.mark.parametrize("keyword", ["landing_page_size", "landing_id_page_size"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_update_sessions_rejects_nonpositive_page_sizes(keyword, value):
+    service = TrajectoryStatsService(FakeClient(), FakeStore())
+
+    with pytest.raises(ValueError, match=f"{keyword} must be positive"):
+        service.update_sessions([], **{keyword: value})

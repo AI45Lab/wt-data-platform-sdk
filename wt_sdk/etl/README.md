@@ -117,7 +117,9 @@ ETL 的正确运行要求以下约束始终成立：
   返回的 patches 通过校验并统一合并后，下一个 stage 才开始，因此后序 stage 能看到前序
   stage 对整个 session 的完整结果。
 - Stage 输入递归只读，业务代码只能返回 `{record_id: {field: desired_value}}`。Stage 自己控制
-  处理零行、一行或多行；引擎负责校验、合并以及最终持久化。
+  处理零行、一行或多行；引擎负责校验、合并以及最终持久化。只检查数据并通过 `context.warn()`
+  上报问题的 stage 可以显式声明 `output_fields = ()` 并返回 `{}`；它不会选择 record 或自行
+  产生 landing update、serving upsert，其他 stage 的执行和输出语义不变。
 - `--page-size` 只限制每页 discovery 轻量行数，不限制随后加载的 session scope 大小。同一 session 的
   discovery 行可以落在不同 page；引擎在当前 bucket/run 内按 `(job_id, session_id)` 去重，
   第一次发现时就重新加载整个 session，因此不会只处理半条轨迹，也不会因跨页重复处理。

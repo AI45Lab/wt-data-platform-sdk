@@ -398,10 +398,6 @@ def _order_and_validate_stages(stages: Sequence[ETLStage]) -> tuple[ETLStage, ..
             raise PipelineConfigurationError(
                 f"stage '{stage.name}' declares duplicate dependencies"
             )
-        if not stage.output_fields:
-            raise PipelineConfigurationError(
-                f"stage '{stage.name}' must declare at least one output field"
-            )
         if len(set(stage.output_fields)) != len(stage.output_fields):
             raise PipelineConfigurationError(
                 f"stage '{stage.name}' declares duplicate output fields"

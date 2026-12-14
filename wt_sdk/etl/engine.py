@@ -1137,13 +1137,13 @@ class ETLEngine:
                     time.sleep(delay)
         raise AssertionError("unreachable read retry state")
 
-    def count_serving_reward_positive_rows(
+    def count_serving_reward_positive_metrics(
         self,
         job_ids: Iterable[str],
-    ) -> dict[str, int]:
-        """Count current serving rows with positive reward for each selected job."""
+    ) -> dict[str, dict[str, int]]:
+        """Count positive-reward rows and distinct sessions in one scan per job."""
 
-        counts: dict[str, int] = {}
+        counts: dict[str, dict[str, int]] = {}
         serving_table = self.client.config.tables.serving_table
         normalized_job_ids = sorted(
             {value.strip() for value in job_ids if isinstance(value, str) and value.strip()}
@@ -1154,15 +1154,38 @@ class ETLEngine:
                 filter_query=(
                     f"job_id = '{_escape_sql(job_id)}' AND reward > 0"
                 ),
-                columns=["id"],
+                columns=["id", "session_id"],
                 partition=job_id,
                 checkout_latest=True,
                 table=serving_table,
                 exclude_none=False,
                 deserialize_json=False,
             )
-            counts[job_id] = len(rows)
+            session_ids = {
+                session_id
+                for row in rows
+                if (
+                    session_id := str(row.get("session_id") or "").strip()
+                )
+            }
+            counts[job_id] = {
+                "rows": len(rows),
+                "sessions": len(session_ids),
+            }
         return counts
+
+    def count_serving_reward_positive_rows(
+        self,
+        job_ids: Iterable[str],
+    ) -> dict[str, int]:
+        """Count current serving rows with positive reward for each selected job."""
+
+        return {
+            job_id: counts["rows"]
+            for job_id, counts in self.count_serving_reward_positive_metrics(
+                job_ids
+            ).items()
+        }
 
     def _table_names(self, pipeline: PipelineDefinition) -> tuple[str, str]:
         source = self.client.config.tables.landing_table
