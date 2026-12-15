@@ -89,13 +89,13 @@ def test_canonical_serving_pipeline_builds_trace_and_tags_then_search_text():
     pipeline = load_pipeline("landing_to_serving_pipeline")
 
     assert [stage.name for stage in pipeline.ordered_stages] == [
-        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
     ]
-    assert pipeline.version == "4"
+    assert pipeline.version == "5"
     assert pipeline.input_scope is PipelineInputScope.MATCHED_ROWS
+    assert pipeline.job_discovery_filter == "is_trainable = true"
 
     result = pipeline.process_session([_row()])
 
@@ -127,14 +127,14 @@ def test_canonical_serving_pipeline_builds_trace_and_tags_then_search_text():
     assert serving.serving_updated_at is None
 
 
-def test_trajectory_check_warning_does_not_block_downstream_serving_stages():
-    result = load_pipeline("landing_to_serving_pipeline").process_session(
+def test_trajectory_check_warning_does_not_block_downstream_landing_stages():
+    result = load_pipeline("landing_enrichment_pipeline").process_session(
         [_row(response=json.dumps({"role": "unsupported", "content": "bad"}))]
     )
 
     assert result.successful_rows == 1
     assert result.failures == ()
-    assert len(result.serving_records) == 1
+    assert result.serving_records == ()
     assert len(result.warnings) == 1
     warning = result.warnings[0]
     assert warning.stage_name == "check_trajectory"
@@ -143,7 +143,7 @@ def test_trajectory_check_warning_does_not_block_downstream_serving_stages():
     assert "unsupported message role" in warning.message
 
 
-def test_trajectory_check_internal_error_does_not_block_downstream_serving_stages(
+def test_trajectory_check_internal_error_does_not_block_downstream_landing_stages(
     monkeypatch,
 ):
     def fail_validation(*args):
@@ -154,11 +154,11 @@ def test_trajectory_check_internal_error_does_not_block_downstream_serving_stage
         fail_validation,
     )
 
-    result = load_pipeline("landing_to_serving_pipeline").process_session([_row()])
+    result = load_pipeline("landing_enrichment_pipeline").process_session([_row()])
 
     assert result.successful_rows == 1
     assert result.failures == ()
-    assert len(result.serving_records) == 1
+    assert result.serving_records == ()
     assert len(result.warnings) == 1
     warning = result.warnings[0]
     assert warning.stage_name == "check_trajectory"
@@ -245,7 +245,6 @@ def test_describe_dag_returns_machine_readable_stage_inventory():
     assert description["pipeline_name"] == "landing_to_serving_pipeline"
     assert description["input_scope"] == "matched_rows"
     assert description["execution_order"] == [
-        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
@@ -254,10 +253,9 @@ def test_describe_dag_returns_machine_readable_stage_inventory():
         {"from": "build_chosen_trace", "to": "build_search_text"},
         {"from": "derive_job_tags", "to": "build_search_text"},
     ]
-    assert description["stages"][0]["output_fields"] == []
-    assert description["stages"][1]["output_fields"] == ["chosen_trace"]
-    assert description["stages"][2]["output_fields"] == ["tags"]
-    assert description["stages"][3]["output_fields"] == ["search_text"]
+    assert description["stages"][0]["output_fields"] == ["chosen_trace"]
+    assert description["stages"][1]["output_fields"] == ["tags"]
+    assert description["stages"][2]["output_fields"] == ["search_text"]
 
 
 def test_canonical_serving_pipeline_skips_session_when_no_stage_selects_rows():
@@ -335,7 +333,6 @@ def test_builtin_factories_are_no_argument_cli_factories():
     landing = load_pipeline("landing_enrichment_pipeline")
 
     assert [stage.name for stage in serving.ordered_stages] == [
-        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
@@ -343,6 +340,7 @@ def test_builtin_factories_are_no_argument_cli_factories():
     assert landing.mode is PipelineMode.LANDING
     assert landing.version == "8"
     assert [type(stage) for stage in landing.ordered_stages] == [
+        CheckTrajectoryStage,
         UpdateIsTrainableStage,
         FreeCotStage,
     ]
@@ -761,7 +759,7 @@ def test_chat_missing_content_emits_semantic_validation_warning():
     assistant = {"role": "assistant", "refusal": "I cannot help with that request."}
     record = _row(response=json.dumps(assistant))
 
-    result = load_pipeline("landing_to_serving_pipeline").process_session([record])
+    result = load_pipeline("landing_enrichment_pipeline").process_session([record])
 
     assert result.successful_rows == 1
     assert result.failures == ()
@@ -793,7 +791,7 @@ def test_chat_missing_content_emits_semantic_validation_warning():
 def test_chat_null_content_emits_schema_validation_warning(assistant):
     record = _row(response=json.dumps(assistant))
 
-    result = load_pipeline("landing_to_serving_pipeline").process_session([record])
+    result = load_pipeline("landing_enrichment_pipeline").process_session([record])
 
     assert result.successful_rows == 1
     assert result.failures == ()

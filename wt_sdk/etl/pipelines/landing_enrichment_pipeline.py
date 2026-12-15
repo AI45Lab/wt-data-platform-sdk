@@ -2,7 +2,7 @@
 
 from ..models import PipelineMode
 from ..pipeline import PipelineDefinition
-from ..stages import FreeCotStage, UpdateIsTrainableStage
+from ..stages import CheckTrajectoryStage, FreeCotStage, UpdateIsTrainableStage
 
 
 def build_pipeline() -> PipelineDefinition:
@@ -10,9 +10,11 @@ def build_pipeline() -> PipelineDefinition:
 
     return PipelineDefinition(
         name="landing_enrichment_pipeline",
+        # The warning-only check preserves v8 plan compatibility: completed
+        # chunks stay valid, while remaining chunks begin running the check.
         version="8",
         mode=PipelineMode.LANDING,
-        stages=(UpdateIsTrainableStage(), FreeCotStage()),
+        stages=(CheckTrajectoryStage(), UpdateIsTrainableStage(), FreeCotStage()),
     )
 
 

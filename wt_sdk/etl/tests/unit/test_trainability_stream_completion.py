@@ -137,7 +137,7 @@ class TestStreamCompletion(unittest.TestCase):
         )
         self.assertEqual(
             [warning.warning_type for warning in result.warnings],
-            ["CompletionMarkerBeforeMaxStep"],
+            ["TrajectoryValidation", "CompletionMarkerBeforeMaxStep"],
         )
         report = process_session(projected, "job", "session", include_rows=False)
         self.assertEqual(report["eligible_row_count"], 17)

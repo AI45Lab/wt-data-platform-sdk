@@ -713,6 +713,28 @@ def test_engine_accumulates_phase_timings(monkeypatch):
     assert summary.sink_duration_ms == 1.0
 
 
+def test_serving_job_excludes_completed_non_trainable_rows():
+    rows = [
+        _row(id="trainable", step_id=0, is_trainable=True, _bucket=3),
+        _row(
+            id="completed-not-trainable",
+            step_id=1,
+            is_trainable=False,
+            is_session_completed=True,
+            _bucket=3,
+        ),
+    ]
+    client = FakeGatewayClient(rows)
+    pipeline = load_pipeline("landing_to_serving_pipeline")
+
+    summary = ETLEngine(client).run_job(pipeline, rows[0]["job_id"], dry_run=True)
+
+    assert summary.discovery_rows == 1
+    assert summary.source_rows == 1
+    assert summary.selected_rows == 1
+    assert summary.failed_rows == 0
+
+
 def test_landing_job_discovery_reads_only_completed_session_markers():
     rows = []
     for session_number in range(3):

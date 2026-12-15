@@ -46,11 +46,11 @@ def test_every_stage_and_pipeline_module_imports():
 def test_trainability_stage_wired_into_landing_pipeline():
     pipeline = load_pipeline("landing_enrichment_pipeline")
 
-    trainability_stage = pipeline.ordered_stages[0]
+    trainability_stage = pipeline.ordered_stages[1]
     assert isinstance(trainability_stage, UpdateIsTrainableStage)
     assert trainability_stage.name == "update_is_trainable"
     assert trainability_stage.dependencies == ()
-    assert pipeline.ordered_stages[1].dependencies == ("update_is_trainable",)
+    assert pipeline.ordered_stages[2].dependencies == ("update_is_trainable",)
 
 
 def test_trainability_stage_runs_inside_landing_pipeline():

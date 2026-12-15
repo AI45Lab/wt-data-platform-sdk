@@ -163,10 +163,14 @@ incremental 模式会使用 checkpoint。
 
 | Pipeline | 模式 | 版本 | Stage（按执行顺序） |
 | --- | --- | --- | --- |
-| `landing_enrichment_pipeline` | landing 原地更新 | v8 | `update_is_trainable`、`freecot` |
-| `landing_to_serving_pipeline` | landing → serving | v4 | `check_trajectory`、`build_chosen_trace`、`derive_job_tags`、`build_search_text` |
+| `landing_enrichment_pipeline` | landing 原地更新 | v8 | `check_trajectory`、`update_is_trainable`、`freecot` |
+| `landing_to_serving_pipeline` | landing → serving | v5 | `build_chosen_trace`、`derive_job_tags`、`build_search_text` |
 
-### `landing_to_serving_pipeline` stage 说明
+为兼容本次已有的整 job chunked 运行，P1 保持 v8：使用原 report dir 续跑时，已成功的
+chunks 不补跑 `check_trajectory`，只有尚未成功的 chunks 执行新增检查。P2 v5 使用新的
+plan 重新 discovery，避免复用 v4 中包含非 trainable 完成行的输入范围。
+
+### `landing_enrichment_pipeline` stage 说明
 
 - **`check_trajectory`**：检查每个 session 中最后一条 `is_session_completed = true` 的记录，
   将其 `messages` 和 `response` 合并为最终对话。`job_id` 包含 `codex`（不区分大小写）时，
@@ -174,6 +178,8 @@ incremental 模式会使用 checkpoint。
   消息角色、工具调用 ID 及工具调用与响应的配对关系。数据或格式问题记录为
   `TrajectoryValidation` warning，检查器异常记录为 `TrajectoryCheckUnavailable` warning。
   该 stage 的 `output_fields = ()`，始终返回空 patch；warning 不会阻断后续 stage。
+
+### `landing_to_serving_pipeline` stage 说明
 - **`build_chosen_trace`**：将 `messages` 和 `response` 写入 `chosen_trace`。
 - **`derive_job_tags`**：从 `job_id` 前四段尽最大努力生成
   `[数据集, harness, 模型, 任务类型]`，无法解析时写入 `None`。
