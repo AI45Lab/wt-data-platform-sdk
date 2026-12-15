@@ -1,10 +1,10 @@
-"""Standalone ``<total_tokens>`` system notes must not split one trajectory.
+"""Harness ``<total_tokens>`` counters must not split one trajectory.
 
-When a model emits only thinking blocks without visible output, the harness can
-insert a retry user prompt before the trailing ``<total_tokens>`` system
-message, shifting that counter to a later index. Ignoring standalone
-``<total_tokens>`` system messages during fingerprinting keeps the session in
-one append-only chain while leaving persisted ``messages`` untouched.
+Claude Code / gateway harnesses may inject ``<total_tokens>...</total_tokens>``
+as standalone ``system`` or ``user`` messages, as extra text blocks inside
+``system``/``user`` content lists, or embedded inside ``system``/``user`` text.
+Filtering all such tags during fingerprinting keeps the session in one
+append-only chain while leaving persisted ``messages`` untouched.
 """
 
 import json
@@ -14,12 +14,13 @@ from wt_sdk.etl.stages.trainability import (
     _detect_trainable_record_ids,
     _fingerprint_messages,
     _is_total_tokens_message,
+    _normalize_message,
 )
 
 
-def _total_tokens_msg(tokens_left: int) -> dict:
+def _total_tokens_msg(tokens_left: int, *, role: str = "system") -> dict:
     return {
-        "role": "system",
+        "role": role,
         "content": f"<total_tokens>{tokens_left} tokens left</total_tokens>",
     }
 
@@ -43,51 +44,144 @@ def _row(
     }
 
 
-def test_is_total_tokens_message_matches_standalone_system_messages():
-    assert _is_total_tokens_message(_total_tokens_msg(14980611)) is True
-    assert _is_total_tokens_message(
-        {"role": "system", "content": "  \n<total_tokens>100 tokens left</total_tokens>\n "}
-    ) is True
-    assert _is_total_tokens_message(
-        {
-            "role": "system",
-            "content": [{"type": "text", "text": "<total_tokens>42 tokens left</total_tokens>"}],
-        }
-    ) is True
+def test_is_total_tokens_message_matches_standalone_system_and_user_messages():
+    assert _is_total_tokens_message(_total_tokens_msg(14980611, role="system")) is True
+    assert _is_total_tokens_message(_total_tokens_msg(14980611, role="user")) is True
+    assert (
+        _is_total_tokens_message(
+            {"role": "system", "content": "  \n<total_tokens>100 tokens left</total_tokens>\n "}
+        )
+        is True
+    )
+    assert (
+        _is_total_tokens_message(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "<total_tokens>42 tokens left</total_tokens>"}
+                ],
+            }
+        )
+        is True
+    )
+    assert (
+        _is_total_tokens_message(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "<total_tokens>10</total_tokens>"},
+                    {"type": "text", "text": "  "},
+                ],
+            }
+        )
+        is True
+    )
 
 
-def test_is_total_tokens_message_preserves_embedded_or_non_system_messages():
-    # Main system prompts with embedded <total_tokens> must not be dropped.
-    assert _is_total_tokens_message(
-        {
-            "role": "system",
-            "content": "You are a Claude agent.\n\n<total_tokens>15000000 tokens left</total_tokens>",
-        }
-    ) is False
-    # Multiple tags separated by real text must not be dropped.
-    assert _is_total_tokens_message(
-        {
-            "role": "system",
-            "content": "<total_tokens>10</total_tokens> important context <total_tokens>20</total_tokens>",
-        }
-    ) is False
-    # Non-system roles must not be dropped.
-    assert _is_total_tokens_message(
-        {"role": "user", "content": "<total_tokens>10 tokens left</total_tokens>"}
-    ) is False
-    assert _is_total_tokens_message(
-        {"role": "assistant", "content": "<total_tokens>10 tokens left</total_tokens>"}
-    ) is False
-    # Multi-block system content must not be dropped.
-    assert _is_total_tokens_message(
-        {
-            "role": "system",
-            "content": [
-                {"type": "text", "text": "System instructions"},
-                {"type": "text", "text": "<total_tokens>10 tokens left</total_tokens>"},
-            ],
-        }
-    ) is False
+def test_is_total_tokens_message_keeps_messages_with_other_content_or_other_roles():
+    # Messages carrying real text alongside <total_tokens> are kept (tag is stripped in normalization).
+    assert (
+        _is_total_tokens_message(
+            {
+                "role": "system",
+                "content": (
+                    "You are a Claude agent.\n\n"
+                    "<total_tokens>15000000 tokens left</total_tokens>"
+                ),
+            }
+        )
+        is False
+    )
+    assert (
+        _is_total_tokens_message(
+            {
+                "role": "user",
+                "content": (
+                    "<total_tokens>10</total_tokens> important context "
+                    "<total_tokens>20</total_tokens>"
+                ),
+            }
+        )
+        is False
+    )
+    # Multi-block user content with non-tag blocks is kept (tag block is stripped in normalization).
+    assert (
+        _is_total_tokens_message(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Solve task"},
+                    {"type": "text", "text": "<total_tokens>10 tokens left</total_tokens>"},
+                ],
+            }
+        )
+        is False
+    )
+    # Empty messages without <total_tokens> are not treated as token-counter messages.
+    assert _is_total_tokens_message({"role": "user", "content": ""}) is False
+    assert (
+        _is_total_tokens_message({"role": "user", "content": [{"type": "text", "text": "   "}]})
+        is False
+    )
+    # Non-system/user roles are not filtered.
+    assert (
+        _is_total_tokens_message(
+            {"role": "assistant", "content": "<total_tokens>10 tokens left</total_tokens>"}
+        )
+        is False
+    )
+    assert (
+        _is_total_tokens_message(
+            {"role": "tool", "content": "<total_tokens>10 tokens left</total_tokens>"}
+        )
+        is False
+    )
+
+
+def test_embedded_total_tokens_tags_and_blocks_are_stripped_during_normalization():
+    user_str_with_tag = {
+        "role": "user",
+        "content": "Solve the task\n\n<total_tokens>15000000 tokens left</total_tokens>",
+    }
+    user_blocks_with_tag = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Solve the task"},
+            {"type": "text", "text": "<total_tokens>14999000 tokens left</total_tokens>"},
+        ],
+    }
+    user_plain = {"role": "user", "content": "Solve the task"}
+
+    assert _normalize_message(user_str_with_tag) == _normalize_message(user_plain)
+    assert _normalize_message(user_blocks_with_tag) == _normalize_message(user_plain)
+
+    user_tool_result_with_tag = {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            {"type": "text", "text": "<total_tokens>14998000 tokens left</total_tokens>"},
+        ],
+    }
+    user_tool_result_plain = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}],
+    }
+    assert _normalize_message(user_tool_result_with_tag) == _normalize_message(
+        user_tool_result_plain
+    )
+
+    system_middle_tag = {
+        "role": "system",
+        "content": (
+            "Section 1\n\n<total_tokens>15000000 tokens left</total_tokens>\n\n"
+            "Today's date is 2026-12-02."
+        ),
+    }
+    system_plain = {
+        "role": "system",
+        "content": "Section 1\n\nToday's date is 2026-12-02.",
+    }
+    assert _normalize_message(system_middle_tag) == _normalize_message(system_plain)
 
 
 def test_shifted_total_tokens_after_no_visible_output_retry_stays_in_one_chain():
@@ -107,19 +201,19 @@ def test_shifted_total_tokens_after_no_visible_output_retry_stays_in_one_chain()
     }
     a2 = {"role": "assistant", "content": "done"}
 
-    step1_msgs = [base_system, u1, _total_tokens_msg(14981520)]
-    step2_msgs = [*step1_msgs, a1, t1, _total_tokens_msg(14980611)]
+    step1_msgs = [base_system, u1, _total_tokens_msg(14981520, role="system")]
+    step2_msgs = [*step1_msgs, a1, t1, _total_tokens_msg(14980611, role="system")]
     # Step 3 inserts retry_prompt BEFORE the trailing <total_tokens> note from step 2.
     step3_msgs = [
         base_system,
         u1,
-        _total_tokens_msg(14981520),
+        _total_tokens_msg(14981520, role="system"),
         a1,
         t1,
         retry_prompt,
-        _total_tokens_msg(14980611),
+        _total_tokens_msg(14980611, role="system"),
     ]
-    step4_msgs = [*step3_msgs, a2, _total_tokens_msg(14980151)]
+    step4_msgs = [*step3_msgs, a2, _total_tokens_msg(14980151, role="system")]
 
     session = (
         _row("row-1", 1, step1_msgs),
@@ -137,22 +231,66 @@ def test_shifted_total_tokens_after_no_visible_output_retry_stays_in_one_chain()
     assert diagnostics["row-3"]["matched_record_id"] == "row-2"
 
 
+def test_user_embedded_and_standalone_total_tokens_variations_stay_in_one_chain():
+    sys_v1 = {
+        "role": "system",
+        "content": "System\n\n<total_tokens>15000000 tokens left</total_tokens>",
+    }
+    sys_v2 = {
+        "role": "system",
+        "content": "System\n\n<total_tokens>14990000 tokens left</total_tokens>",
+    }
+    u1_v1 = {
+        "role": "user",
+        "content": "question 1\n\n<total_tokens>14995000 tokens left</total_tokens>",
+    }
+    u1_v2 = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "question 1"},
+            {"type": "text", "text": "<total_tokens>14990000 tokens left</total_tokens>"},
+        ],
+    }
+    u1_plain = {"role": "user", "content": "question 1"}
+    a1 = {"role": "assistant", "content": "answer 1"}
+    u2 = {"role": "user", "content": "question 2"}
+    a2 = {"role": "assistant", "content": "answer 2"}
+
+    session = (
+        _row("row-1", 1, [sys_v1, u1_v1, _total_tokens_msg(14995000, role="user")]),
+        _row("row-2", 2, [sys_v2, u1_v2, a1, u2, _total_tokens_msg(14990000, role="user")]),
+        _row(
+            "row-3",
+            3,
+            [sys_v2, u1_plain, a1, u2, a2, _total_tokens_msg(14985000, role="user")],
+            is_session_completed=True,
+            reward=1.0,
+        ),
+    )
+
+    diagnostics: dict = {}
+    trainable_ids = _detect_trainable_record_ids(session, diagnostics=diagnostics)
+
+    assert trainable_ids == {"row-3"}
+    assert {evidence["chain_count"] for evidence in diagnostics.values()} == {1}
+
+
 def test_total_tokens_filtering_does_not_modify_persisted_messages():
     step1_msgs = [
-        {"role": "system", "content": "prompt"},
-        {"role": "user", "content": "q1"},
-        _total_tokens_msg(1000),
+        {"role": "system", "content": "prompt\n\n<total_tokens>1000 tokens left</total_tokens>"},
+        {"role": "user", "content": "q1\n\n<total_tokens>1000 tokens left</total_tokens>"},
+        _total_tokens_msg(1000, role="user"),
     ]
     step2_msgs = [
-        {"role": "system", "content": "prompt"},
+        {"role": "system", "content": "prompt\n\n<total_tokens>950 tokens left</total_tokens>"},
         {"role": "user", "content": "q1"},
         {"role": "user", "content": "retry"},
-        _total_tokens_msg(1000),
+        _total_tokens_msg(950, role="system"),
     ]
     step3_msgs = [
         *step2_msgs,
         {"role": "assistant", "content": "a1"},
-        _total_tokens_msg(900),
+        _total_tokens_msg(900, role="user"),
     ]
     original_json = [json.dumps(m) for m in (step1_msgs, step2_msgs, step3_msgs)]
     session = (
@@ -178,7 +316,7 @@ def test_total_tokens_filtering_does_not_modify_persisted_messages():
     assert [record["messages"] for record in session] == original_json
 
 
-def test_differing_embedded_total_tokens_system_prompts_still_split_chains():
+def test_differing_embedded_total_tokens_prompts_still_split_chains():
     session = [
         _row(
             "row-1",

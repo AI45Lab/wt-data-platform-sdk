@@ -30,12 +30,12 @@ _NORMALIZED_CURRENT_DATE = "<normalized-current-date>"
 # ``cch=<value>;`` field, so otherwise identical system prompts never match.
 # The field and its leading inline whitespace are removed before fingerprinting.
 _HARNESS_CCH_PATTERN = re.compile(r"[ \t]*\bcch=[^;\s]*;?")
-# Harness-injected standalone ``<total_tokens>...</total_tokens>`` system
-# messages act as per-turn counters and can shift position when a retry prompt
-# is inserted before them. Ignore them during fingerprinting without modifying
-# persisted ``messages``.
-_HARNESS_TOTAL_TOKENS_MESSAGE_PATTERN = re.compile(
-    r"^\s*<total_tokens>(?:(?!</total_tokens>).)*</total_tokens>\s*$",
+# Harness-injected ``<total_tokens>...</total_tokens>`` counters may appear as
+# standalone ``system``/``user`` messages or embedded inside ``system``/``user``
+# text blocks, and can shift or update between retries. Filter them during
+# fingerprinting without modifying persisted ``messages``.
+_HARNESS_TOTAL_TOKENS_TAG_PATTERN = re.compile(
+    r"<total_tokens>(?:(?!</total_tokens>).)*</total_tokens>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
@@ -52,8 +52,10 @@ class UpdateIsTrainableStage(ETLStage):
     before matching, the date in Claude Code's harness-managed ``currentDate``
     reminder is replaced by a stable placeholder, every per-request
     ``cch=<value>`` field (from Claude Code's billing header) is removed, and
-    standalone ``<total_tokens>...</total_tokens>`` system messages are ignored
-    during fingerprinting without modifying persisted ``messages``. Each
+    all ``<total_tokens>...</total_tokens>`` tags in ``system``/``user``
+    messages (including standalone ``<total_tokens>`` messages and text blocks)
+    are filtered out during fingerprinting without modifying persisted
+    ``messages``. Each
     chain tail contains the complete messages of one
     structurally separated trajectory. A later strict prefix of an active chain
     tail is treated as a retry reset, so the abandoned longer row is not a
@@ -62,9 +64,9 @@ class UpdateIsTrainableStage(ETLStage):
     ``MIN_SIDE_CHAIN_LENGTH`` records are not trainable, including when the session
     contains only one chain. Filtering error rows does not prevent the remaining rows from being
     processed. Apart from masking the harness-managed date and ``cch`` values
-    and ignoring standalone ``<total_tokens>`` system messages during matching,
-    this stage assigns no semantic meaning to message contents and copies the
-    completion record's non-null ``reward`` to every selected row.
+    and filtering ``<total_tokens>`` counters in ``system``/``user`` messages
+    during matching, this stage assigns no semantic meaning to message contents
+    and copies the completion record's non-null ``reward`` to every selected row.
     """
 
     name = "update_is_trainable"
@@ -553,21 +555,31 @@ def _fingerprint_messages(messages: Sequence[Any]) -> list[str]:
 
 
 def _is_total_tokens_message(message: Any) -> bool:
-    """Return whether a message is a standalone ``<total_tokens>`` system note."""
+    """Return whether a ``system``/``user`` message contains only ``<total_tokens>`` tags."""
 
-    if not isinstance(message, Mapping) or message.get("role") != "system":
+    if not isinstance(message, Mapping) or message.get("role") not in ("user", "system"):
         return False
     content = message.get("content")
     if isinstance(content, str):
-        return bool(_HARNESS_TOTAL_TOKENS_MESSAGE_PATTERN.match(content))
-    if isinstance(content, list) and len(content) == 1:
-        item = content[0]
-        if (
-            isinstance(item, Mapping)
-            and item.get("type") == "text"
-            and isinstance(item.get("text"), str)
-        ):
-            return bool(_HARNESS_TOTAL_TOKENS_MESSAGE_PATTERN.match(item["text"]))
+        return bool(
+            _HARNESS_TOTAL_TOKENS_TAG_PATTERN.search(content)
+            and not _strip_total_tokens_tags(content)
+        )
+    if isinstance(content, list) and content:
+        saw_tag = False
+        for item in content:
+            if not (
+                isinstance(item, Mapping)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                return False
+            text = item["text"]
+            if _HARNESS_TOTAL_TOKENS_TAG_PATTERN.search(text):
+                saw_tag = True
+            if _strip_total_tokens_tags(text).strip():
+                return False
+        return saw_tag
     return False
 
 
@@ -580,14 +592,17 @@ def _normalize_message(message: Any) -> Any:
     normalized = dict(message)
     content = normalized.get("content")
     if isinstance(content, str):
+        normalized_text = _normalize_volatile_harness_text(content)
         if message.get("role") == "user":
-            normalized["content"] = [
-                {"type": "text", "text": _normalize_volatile_harness_text(content)}
-            ]
+            normalized["content"] = [{"type": "text", "text": normalized_text}]
         else:
-            normalized["content"] = _normalize_volatile_harness_text(content)
+            normalized["content"] = normalized_text
     elif isinstance(content, list):
-        normalized["content"] = [_normalize_content_item(item) for item in content]
+        normalized["content"] = [
+            normalized_item
+            for item in content
+            if (normalized_item := _normalize_content_item(item)) is not None
+        ]
     return normalized
 
 
@@ -597,14 +612,28 @@ def _normalize_content_item(item: Any) -> Any:
     text = item.get("text")
     if not isinstance(text, str):
         return item
+    if _HARNESS_TOTAL_TOKENS_TAG_PATTERN.search(text) and not _strip_total_tokens_tags(text):
+        return None
     normalized_item = dict(item)
     normalized_item["text"] = _normalize_volatile_harness_text(text)
     return normalized_item
 
 
-def _normalize_volatile_harness_text(text: str) -> str:
-    """Drop ``cch=<value>`` fields and mask the currentDate reminder's date."""
+def _strip_total_tokens_tags(text: str) -> str:
+    """Remove harness-injected ``<total_tokens>...</total_tokens>`` tags."""
 
+    if not _HARNESS_TOTAL_TOKENS_TAG_PATTERN.search(text):
+        return text
+    stripped = _HARNESS_TOTAL_TOKENS_TAG_PATTERN.sub("", text)
+    stripped = re.sub(r"[ \t]+\n", "\n", stripped)
+    stripped = re.sub(r"\n{3,}", "\n\n", stripped)
+    return stripped.strip()
+
+
+def _normalize_volatile_harness_text(text: str) -> str:
+    """Drop ``<total_tokens>`` tags and ``cch`` fields, and mask currentDate."""
+
+    text = _strip_total_tokens_tags(text)
     text = _HARNESS_CCH_PATTERN.sub("", text)
     return _HARNESS_CURRENT_DATE_PATTERN.sub(
         lambda match: (
