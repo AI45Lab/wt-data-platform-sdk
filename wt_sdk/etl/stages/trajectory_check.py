@@ -1,40 +1,50 @@
-"""Validate the final conversation in a trajectory session."""
+"""Validate the final conversation in a trajectory session.
+
+Item shape is validated by the JSON specs bundled in ``tools/schema``; this
+module only owns the rules that span messages (pairing, ordering, roles).
+"""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
+from functools import cache
 from importlib.resources import as_file, files
 from typing import Any
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 
 from ..exceptions import StageTransformError
 from ..stage import ETLStage, Session, SessionPatch, StageContext
 
 _SPEC_FILES = {
     "chat": "openai_chat.json",
-    "response": "openresponses.json",
+    "response": "openai_responses.json",
 }
-_CHAT_SCHEMAS = {
-    "system": "ChatCompletionRequestSystemMessage",
+# The bundled specs model variants with oneOf plus a `discriminator`. Dispatching
+# on the discriminator keeps every schema error attached to the field that broke
+# instead of collapsing into "is not valid under any of the given schemas".
+_CHAT_ROLE_SCHEMAS = {
     "developer": "ChatCompletionRequestDeveloperMessage",
+    "system": "ChatCompletionRequestSystemMessage",
     "user": "ChatCompletionRequestUserMessage",
     "assistant": "ChatCompletionRequestAssistantMessage",
     "tool": "ChatCompletionRequestToolMessage",
     "function": "ChatCompletionRequestFunctionMessage",
 }
-_RESPONSE_MESSAGE_SCHEMAS = {
-    "user": "UserMessageItemParam",
-    "system": "SystemMessageItemParam",
-    "developer": "DeveloperMessageItemParam",
-    "assistant": "AssistantMessageItemParam",
-}
-_RESPONSE_TYPE_SCHEMAS = {
-    "reasoning": "ReasoningItemParam",
-    "compaction": "CompactionSummaryItemParam",
-    "item_reference": "ItemReferenceParam",
-    "function_call": "FunctionCallItemParam",
+_RESPONSE_ITEM_SCHEMAS = {
+    "function_call": "FunctionToolCall",
     "function_call_output": "FunctionCallOutputItemParam",
+    "reasoning": "ReasoningItem",
+    "compaction": "CompactionSummaryItemParam",
+}
+# Definitions the code addresses by name; a spec missing one is broken, not a
+# bad record, so it is caught while loading instead of per record.
+_SPEC_REQUIRED_SCHEMAS = {
+    "chat": set(_CHAT_ROLE_SCHEMAS.values()) | {"ChatCompletionRequestMessage"},
+    "response": set(_RESPONSE_ITEM_SCHEMAS.values())
+    | {"InputMessage", "OutputMessage", "Item", "ItemReferenceParam"},
 }
 # Bounded diagnostics keep one pathological record from producing a megabyte
 # long StageTransformError message in logs and failure records.
@@ -60,9 +70,7 @@ class CheckTrajectoryStage(ETLStage):
         if not session:
             return {}
         completed_records = [
-            record
-            for record in session
-            if record.get("is_session_completed") is True
+            record for record in session if record.get("is_session_completed") is True
         ]
         if not completed_records:
             return {}
@@ -73,21 +81,25 @@ class CheckTrajectoryStage(ETLStage):
         try:
             messages = _decode_json(record.get("messages"), "messages", record_id)
             response = _decode_json(record.get("response"), "response", record_id)
-            check_messages(messages, record_id)
-            response_items = _response_items(response, record_id)
-            api_format = "response" if "codex" in job_id.lower() else "chat"
+            _require_messages(messages, record_id)
+            response_items = _normalize_response_items(response, record_id)
             conversation = [*messages, *response_items]
-            errors = _trajectory_errors(conversation, api_format)
-            spec_version = _load_spec(api_format).spec_version
+            api_format = "response" if "codex" in job_id.lower() else "chat"
+            errors = _validate_conversation(conversation, api_format)
             if errors:
-                details = _format_errors(errors, spec_version)
+                details = _describe_errors(errors)
                 context.warn(
                     f"trajectory {api_format} validation failed for record {record_id!r}: {details}",
                     warning_type="TrajectoryValidation",
                 )
+        except _SpecError as exc:
+            context.warn(
+                f"trajectory check unusable for record {record_id!r}: {exc}",
+                warning_type="TrajectorySpecInvalid",
+            )
         except StageTransformError as exc:
             context.warn(str(exc), warning_type="TrajectoryValidation")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             context.warn(
                 f"trajectory check unavailable for record {record_id!r}: "
                 f"{type(exc).__name__}: {exc}",
@@ -97,6 +109,7 @@ class CheckTrajectoryStage(ETLStage):
 
 
 def _decode_json(value: object, field: str, record_id: str) -> object:
+    """Decode one JSON encoded record field, or reject the record."""
     if not isinstance(value, str) or not value.strip():
         raise StageTransformError(
             f"{field} must be a non-empty JSON string for record {record_id!r}",
@@ -111,8 +124,8 @@ def _decode_json(value: object, field: str, record_id: str) -> object:
         ) from exc
 
 
-def check_messages(messages: object, record_id: str):
-    """Return messages items; a list keeps already-split provider output intact."""
+def _require_messages(messages: object, record_id: str) -> None:
+    """Reject anything but a non-empty JSON array of message objects."""
     if (
         not isinstance(messages, list)
         or not messages
@@ -124,9 +137,8 @@ def check_messages(messages: object, record_id: str):
         )
 
 
-def _response_items(response: object, record_id: str) -> list[Any]:
-    """Return response items; a list keeps already-split provider output intact."""
-
+def _normalize_response_items(response: object, record_id: str) -> list[Mapping[str, Any]]:
+    """Validate the response and normalize it to a non-empty list of items."""
     if isinstance(response, Mapping):
         return [response]
     if (
@@ -142,9 +154,10 @@ def _response_items(response: object, record_id: str) -> list[Any]:
     )
 
 
-def _format_errors(errors: Sequence[Mapping[str, str]], spec_version: str) -> str:
+def _describe_errors(errors: Sequence[Mapping[str, str]]) -> str:
+    """Render a warning body: a capped summary plus one line per error."""
     summary = (
-        f"spec_version={spec_version}, error_count={len(errors)}, "
+        f"error_count={len(errors)}, "
         f"truncated={str(len(errors) > _MAX_REPORTED_ERRORS).lower()}"
     )
     details = [
@@ -155,30 +168,112 @@ def _format_errors(errors: Sequence[Mapping[str, str]], spec_version: str) -> st
     return " | ".join([summary, *details])
 
 
-@lru_cache(maxsize=None)
-def _load_spec(api_format: str) -> Any:
+class _SpecError(StageTransformError):
+    """Raised when a bundled schema file is unusable, unlike bad record data."""
+
+
+class _Spec:
+    """Validate one item against one definition bundled with the spec file.
+
+    The definitions live in a top level ``schemas`` object and point at each
+    other with document relative ``#/schemas/...`` references. Such a reference
+    only resolves while the validator's root is that whole document, so each
+    validator keeps the definitions as its root and validates through ``$ref``.
+    """
+
+    def __init__(self, path: str, required: set[str]) -> None:
+        with open(path, encoding="utf-8") as file:
+            document = json.load(file)
+
+        definitions = document.get("schemas") if isinstance(document, Mapping) else None
+        if not definitions:
+            raise _SpecError(f"schema spec {path!r} has no 'schemas' object")
+        missing = required - set(definitions)
+        if missing:
+            raise _SpecError(f"schema spec {path!r} is missing {', '.join(sorted(missing))}")
+
+        self._validators: dict[str, Any] = {}
+        for name, definition in definitions.items():
+            try:
+                Draft202012Validator.check_schema(definition)
+            except SchemaError as exc:
+                raise _SpecError(
+                    f"schema spec {path!r} definition {name!r} is invalid: {exc.message}"
+                ) from exc
+            self._validators[name] = Draft202012Validator(
+                {"schemas": definitions, "$ref": f"#/schemas/{name}"}
+            )
+
+    def validate(self, data: Any, schema_name: str) -> list[str]:
+        validator = self._validators.get(schema_name)
+        if validator is None:
+            raise _SpecError(f"schema {schema_name!r} is not defined in the spec")
+        return [self._format_error(error) for error in validator.iter_errors(data)]
+
+    @staticmethod
+    def _format_error(error: Any) -> str:
+        """Render one validation error as a short, field level message.
+
+        jsonschema reports only "is not valid under any of the given schemas" for a
+        failing oneOf/anyOf and keeps the field level reasons in ``error.context``,
+        so descend into the deepest branch. A union of ``{"required": [field]}``
+        branches is the JSON Schema idiom for "at least one of these keys" and is
+        rendered as such rather than naming a single branch.
+        """
+        while error.context:
+            alternatives: list[str] = []
+            if error.validator in ("anyOf", "oneOf"):
+                for branch in error.validator_value:
+                    if not isinstance(branch, Mapping) or list(branch) != ["required"]:
+                        alternatives = []
+                        break
+                    required = branch["required"]
+                    if not isinstance(required, list) or len(required) != 1:
+                        alternatives = []
+                        break
+                    alternatives.append(str(required[0]))
+            if alternatives:
+                return "has none of: " + ", ".join(alternatives)
+            # At equal depth a missing field explains more than a mismatched one,
+            # because oneOf also reports every rejected variant's type enum.
+            error = max(
+                error.context,
+                key=lambda child: (len(child.absolute_path), child.validator == "required"),
+            )
+
+        path = ".".join(str(part) for part in error.absolute_path)
+        return f"{path}: {error.message}" if path else error.message
+
+
+@cache
+def _load_spec(api_format: str) -> _Spec:
     """Load one bundled spec once per process; validation is otherwise 100x slower."""
 
-    from llm_comply.schema import SpecLoader
-
-    resource = files("llm_comply") / "specs" / _SPEC_FILES[api_format]
+    try:
+        filename = _SPEC_FILES[api_format]
+    except KeyError:
+        raise ValueError(f"unsupported api_format {api_format!r}") from None
+    resource = files("wt_sdk.etl.tools") / "schema" / filename
     with as_file(resource) as path:
-        return SpecLoader(str(path))
+        return _Spec(str(path), _SPEC_REQUIRED_SCHEMAS[api_format])
 
 
-def _trajectory_errors(items: Sequence[Any], api_format: str) -> list[dict[str, str]]:
-    if api_format not in _SPEC_FILES:
-        raise ValueError(f"unsupported api_format {api_format!r}")
+def _validate_conversation(items: Sequence[Mapping[str, Any]], api_format: str) -> list[dict[str, str]]:
+    """Validate the concatenated conversation one item at a time.
+
+    The record fields have already been decoded and normalized, so the
+    validators below may index items directly.
+    """
     spec = _load_spec(api_format)
     errors: list[dict[str, str]] = []
     if api_format == "chat":
-        _validate_chat(items, spec, errors)
+        _validate_chat_conversation(items, spec, errors)
     else:
-        _validate_response(items, spec, errors)
+        _validate_response_conversation(items, spec, errors)
     return errors
 
 
-def _issue(path: str, message: str, source: str) -> dict[str, str]:
+def _make_error(path: str, message: str, source: str) -> dict[str, str]:
     return {"path": path, "message": message, "source": source}
 
 
@@ -190,47 +285,32 @@ def _add_schema_errors(
     errors: list[dict[str, str]],
 ) -> None:
     for message in spec.validate(item, schema_name):
-        errors.append(_issue(path, message, "llm-comply.schema"))
+        errors.append(_make_error(path, message, "llm-comply.schema"))
 
 
-def _validate_chat(
-    items: list[Any],
+def _validate_chat_conversation(
+    items: Sequence[Mapping[str, Any]],
     spec: Any,
     errors: list[dict[str, str]],
 ) -> None:
-    from llm_comply.test_case import ValidatorContext
-    from llm_comply.validators import chat_has_message, chat_has_tool_calls
-
     known_calls: dict[str, str] = {}
     responded_calls: set[str] = set()
     pending_calls: dict[str, str] = {}
     final_index = len(items) - 1
-    ctx = ValidatorContext()
 
     for index, item in enumerate(items):
         path = f"messages[{index}]"
         role = item.get("role")
 
-        schema_name = _CHAT_SCHEMAS.get(role)
-        if schema_name is None:
-            errors.append(
-                _issue(f"{path}.role", f"unsupported message role {role!r}", "trajectory")
-            )
+        if isinstance(role, str) and role in _CHAT_ROLE_SCHEMAS:
+            _add_schema_errors(spec, item, _CHAT_ROLE_SCHEMAS[role], path, errors)
         else:
-            _add_schema_errors(spec, item, schema_name, path, errors)
-
-        if role == "assistant":
-            response = {"choices": [{"message": item}]}
-            if "content" not in item:
-                for message in chat_has_message(response, ctx):
-                    errors.append(_issue(path, message, "llm-comply.semantic"))
-            if isinstance(item.get("tool_calls"), list):
-                for message in chat_has_tool_calls(response, ctx):
-                    errors.append(_issue(path, message, "llm-comply.semantic"))
+            # Unknown roles fall through to the union, which rejects them.
+            _add_schema_errors(spec, item, "ChatCompletionRequestMessage", path, errors)
 
         if index == 0 and role not in ("system", "developer", "user"):
             errors.append(
-                _issue(
+                _make_error(
                     f"{path}.role",
                     "conversation must start with a system, developer, or user message, "
                     f"got {role!r}",
@@ -243,7 +323,7 @@ def _validate_chat(
             if isinstance(call_id, str) and call_id.strip():
                 if call_id not in known_calls:
                     errors.append(
-                        _issue(
+                        _make_error(
                             f"{path}.tool_call_id",
                             "no preceding assistant tool call matches",
                             "trajectory",
@@ -251,7 +331,7 @@ def _validate_chat(
                     )
                 elif call_id in responded_calls:
                     errors.append(
-                        _issue(
+                        _make_error(
                             f"{path}.tool_call_id",
                             f"duplicate response for tool call {call_id!r}",
                             "trajectory",
@@ -267,7 +347,7 @@ def _validate_chat(
         if role != "tool" and pending_calls:
             for call_id, call_path in pending_calls.items():
                 errors.append(
-                    _issue(
+                    _make_error(
                         call_path,
                         f"tool call {call_id!r} has no matching tool response",
                         "trajectory",
@@ -284,7 +364,7 @@ def _validate_chat(
                 if isinstance(call_id, str) and call_id.strip():
                     if call_id in known_calls:
                         errors.append(
-                            _issue(
+                            _make_error(
                                 f"{call_path}.id",
                                 f"duplicate tool call ID {call_id!r}",
                                 "trajectory",
@@ -295,31 +375,36 @@ def _validate_chat(
                         if index != final_index:
                             pending_calls[call_id] = f"{call_path}.id"
 
-    if isinstance(items[final_index], Mapping):
-        role = items[final_index].get("role")
-        if role != "assistant":
-            errors.append(
-                _issue(
-                    f"messages[{final_index}].role",
-                    f"final response must be an assistant message, got {role!r}",
-                    "trajectory",
-                )
+    role = items[final_index].get("role")
+    if role != "assistant":
+        errors.append(
+            _make_error(
+                f"messages[{final_index}].role",
+                f"final response must be an assistant message, got {role!r}",
+                "trajectory",
             )
-
-
-def _is_reasoning_text_content(value: object) -> bool:
-    return (
-        isinstance(value, list)
-        and bool(value)
-        and all(
-            isinstance(part, Mapping) and part.get("type") == "reasoning_text"
-            for part in value
         )
-    )
 
 
-def _validate_response(
-    items: list[Any],
+def _response_schema_name(item: Mapping[str, Any], item_type: Any) -> str:
+    """Return the `Item` variant this item claims to be, or the union."""
+    if isinstance(item_type, str) and item_type in _RESPONSE_ITEM_SCHEMAS:
+        return _RESPONSE_ITEM_SCHEMAS[item_type]
+    if item_type == "message":
+        # InputMessage and OutputMessage only differ by role.
+        return "OutputMessage" if item.get("role") == "assistant" else "InputMessage"
+    if (
+        item_type in (None, "item_reference")
+        and "id" in item
+        and set(item).issubset({"type", "id"})
+    ):
+        return "ItemReferenceParam"
+    # Unknown or absent type: the union rejects it with a schema error.
+    return "Item"
+
+
+def _validate_response_conversation(
+    items: Sequence[Mapping[str, Any]],
     spec: Any,
     errors: list[dict[str, str]],
 ) -> None:
@@ -330,59 +415,16 @@ def _validate_response(
 
     for index, item in enumerate(items):
         path = f"input[{index}]"
-        if not isinstance(item, Mapping):
-            errors.append(_issue(path, "expected an input item object", "trajectory"))
-            continue
-
         item_type = item.get("type")
-        if item_type == "message":
-            schema_name = _RESPONSE_MESSAGE_SCHEMAS.get(item.get("role"))
-        elif item_type in _RESPONSE_TYPE_SCHEMAS:
-            schema_name = _RESPONSE_TYPE_SCHEMAS[item_type]
-        elif (
-            item_type in (None, "item_reference")
-            and "id" in item
-            and set(item).issubset({"type", "id"})
-        ):
-            schema_name = "ItemReferenceParam"
-        else:
-            schema_name = None
-
-        if schema_name is None:
-            field = "role" if item_type == "message" else "type"
-            value = item.get(field)
-            errors.append(
-                _issue(f"{path}.{field}", f"unsupported input item {field} {value!r}", "trajectory")
-            )
-        else:
-            schema_item = item
-            if item_type == "reasoning" and _is_reasoning_text_content(item.get("content")):
-                for content_index, content_part in enumerate(item["content"]):
-                    _add_schema_errors(
-                        spec,
-                        content_part,
-                        "ReasoningTextContent",
-                        f"{path}.content[{content_index}]",
-                        errors,
-                    )
-                schema_item = {**item, "content": None}
-            if (
-                item_type == "message"
-                and item.get("role") == "assistant"
-                and "phase" in item
-                and item["phase"] is None
-            ):
-                schema_item = {
-                    key: value for key, value in schema_item.items() if key != "phase"
-                }
-            _add_schema_errors(spec, schema_item, schema_name, path, errors)
+        schema_name = _response_schema_name(item, item_type)
+        _add_schema_errors(spec, item, schema_name, path, errors)
 
         # Calls and their outputs may arrive in parallel batches, so pending
         # calls only expire when an unrelated item type starts a new turn.
         if item_type not in ("function_call", "function_call_output") and pending_calls:
             for call_id, call_path in pending_calls.items():
                 errors.append(
-                    _issue(
+                    _make_error(
                         call_path,
                         f"function call {call_id!r} has no matching output",
                         "trajectory",
@@ -395,7 +437,7 @@ def _validate_response(
             if isinstance(call_id, str) and call_id:
                 if call_id in known_calls:
                     errors.append(
-                        _issue(
+                        _make_error(
                             f"{path}.call_id",
                             f"duplicate function call ID {call_id!r}",
                             "trajectory",
@@ -411,7 +453,7 @@ def _validate_response(
             if isinstance(call_id, str) and call_id:
                 if call_id not in known_calls:
                     errors.append(
-                        _issue(
+                        _make_error(
                             f"{path}.call_id",
                             "no preceding function_call matches",
                             "trajectory",
@@ -419,7 +461,7 @@ def _validate_response(
                     )
                 elif call_id in responded_calls:
                     errors.append(
-                        _issue(
+                        _make_error(
                             f"{path}.call_id",
                             f"duplicate output for function call {call_id!r}",
                             "trajectory",
@@ -431,17 +473,34 @@ def _validate_response(
 
     for call_id, call_path in pending_calls.items():
         errors.append(
-            _issue(call_path, f"function call {call_id!r} has no matching output", "trajectory")
+            _make_error(call_path, f"function call {call_id!r} has no matching output", "trajectory")
         )
 
     last = items[final_index]
-    if isinstance(last, Mapping) and last.get("type") == "message":
+
+    if last.get("type") == "message":
         role = last.get("role")
         if role != "assistant":
             errors.append(
-                _issue(
+                _make_error(
                     f"input[{final_index}].role",
                     f"final response must be an assistant message, got {role!r}",
+                    "trajectory",
+                )
+            )
+        if last.get("status") != "completed":
+            errors.append(
+                _make_error(
+                    f"input[{final_index}].status",
+                    "final assistant message must have completed status",
+                    "trajectory",
+                )
+            )
+        if last.get("phase") not in (None, "final_answer"):
+            errors.append(
+                _make_error(
+                    f"input[{final_index}].phase",
+                    "final assistant message phase must be 'final_answer' or null",
                     "trajectory",
                 )
             )
