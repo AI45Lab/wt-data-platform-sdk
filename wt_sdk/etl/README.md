@@ -163,7 +163,7 @@ incremental 模式会使用 checkpoint。
 
 | Pipeline | 模式 | 版本 | Stage（按执行顺序） |
 | --- | --- | --- | --- |
-| `landing_enrichment_pipeline` | landing 原地更新 | v7 | `update_is_trainable`、`freecot` |
+| `landing_enrichment_pipeline` | landing 原地更新 | v8 | `update_is_trainable`、`freecot` |
 | `landing_to_serving_pipeline` | landing → serving | v4 | `check_trajectory`、`build_chosen_trace`、`derive_job_tags`、`build_search_text` |
 
 ### `landing_to_serving_pipeline` stage 说明
