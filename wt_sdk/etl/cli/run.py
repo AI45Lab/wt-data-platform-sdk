@@ -195,14 +195,24 @@ def _stage_log(stage: str, message: str) -> None:
     print(f"[{stage}] {message}", file=sys.stderr, flush=True)
 
 
-def _run_trajectory_stats_update(client, session_keys: set[SessionKey]) -> dict:
+def _run_trajectory_stats_update(
+    client,
+    session_keys: set[SessionKey],
+    *,
+    landing_page_size: int = 100,
+    landing_id_page_size: int = 1000,
+) -> dict:
     """Update production statistics after serving rows have been published."""
     keys = sorted(session_keys)
     with TrajectoryStatsStore() as store:
         service = TrajectoryStatsService(client, store)
         session_identities = [(key.job_id, key.session_id) for key in keys]
         affected_categories = service.category_keys_for_sessions(session_identities)
-        sessions_updated = service.update_session_metrics(session_identities)
+        sessions_updated = service.update_session_metrics(
+            session_identities,
+            landing_page_size=landing_page_size,
+            landing_id_page_size=landing_id_page_size,
+        )
         affected_categories.update(service.category_keys_for_sessions(session_identities))
         _stage_log("P2-CATEGORY-STATS", "recomputing affected category trajectory statistics")
         category_result = service.update_categories(affected_categories)
@@ -302,6 +312,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=100,
         help="Maximum landing patches or serving records in one sink request.",
+    )
+    parser.add_argument(
+        "--stats-landing-page-size",
+        type=int,
+        default=100,
+        help="Landing payload rows read per query by trajectory session stats.",
+    )
+    parser.add_argument(
+        "--stats-landing-id-page-size",
+        type=int,
+        default=1000,
+        help="Lightweight landing ID rows read per query by trajectory session stats.",
     )
     parser.add_argument(
         "--settle-delay-seconds",
@@ -418,6 +440,10 @@ def main() -> int:
         raise SystemExit("--chunk-size must be positive")
     if args.sink_batch_size <= 0:
         raise SystemExit("--sink-batch-size must be positive")
+    if args.stats_landing_page_size <= 0:
+        raise SystemExit("--stats-landing-page-size must be positive")
+    if args.stats_landing_id_page_size <= 0:
+        raise SystemExit("--stats-landing-id-page-size must be positive")
     if args.skip_serving_reward_count and not (args.job_id and args.session_id):
         raise SystemExit("--skip-serving-reward-count is internal to chunked session workers")
 
@@ -450,6 +476,8 @@ def main() -> int:
                 trainability_policy=trainability_policy,
                 session_batch_size=args.session_batch_size,
                 sink_batch_size=args.sink_batch_size,
+                stats_landing_page_size=args.stats_landing_page_size,
+                stats_landing_id_page_size=args.stats_landing_id_page_size,
                 report_dir=args.report_dir,
                 chunk_size=args.chunk_size,
                 dry_run=args.dry_run,
@@ -652,6 +680,8 @@ def main() -> int:
                     trajectory_stats = _run_trajectory_stats_update(
                         client,
                         summary.delivered_sessions,
+                        landing_page_size=args.stats_landing_page_size,
+                        landing_id_page_size=args.stats_landing_id_page_size,
                     )
                 except Exception as exc:
                     summary.add_failure(

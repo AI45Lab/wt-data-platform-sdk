@@ -1491,6 +1491,82 @@ def test_landing_ingest_enforces_null_serving_time_without_mutating_input(monkey
     assert record.serving_updated_at == 123
 
 
+@pytest.mark.parametrize(
+    ("method_name", "is_batch"),
+    [
+        ("ingest_landing", False),
+        ("ingest_landing_batch", True),
+        ("upsert_landing", False),
+        ("upsert_landing_batch", True),
+    ],
+)
+@pytest.mark.parametrize("touch_source_updated_at", [True, False])
+def test_landing_writes_manage_source_time_without_mutating_inputs(
+    monkeypatch,
+    method_name,
+    is_batch,
+    touch_source_updated_at,
+):
+    fake_session = FakeSession(attach_df_timing=False)
+    monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
+    old_source_time = 1_800_000_000_000
+    write_time = 1_900_000_000_456
+    records = [
+        LandingRecord(
+            dataset_type="RL",
+            id=f"landing-{index}",
+            created_at=100,
+            source_updated_at=old_source_time + index,
+            serving_updated_at=123,
+            job_id="job-123",
+        )
+        for index in range(2 if is_batch else 1)
+    ]
+    monkeypatch.setattr(sdk_time, "now_ms", lambda: write_time)
+    client = WTGatewayClient(GatewayConfig(tables=TableConfig(landing_table="landing_test")))
+
+    write_kwargs = (
+        {} if touch_source_updated_at else {"touch_source_updated_at": False}
+    )
+    getattr(client, method_name)(
+        records if is_batch else records[0],
+        **write_kwargs,
+    )
+
+    stored = fake_session.rows["landing_test"]
+    expected_source_times = (
+        [write_time] * len(records)
+        if touch_source_updated_at
+        else [old_source_time + index for index in range(len(records))]
+    )
+    assert [row["source_updated_at"] for row in stored] == expected_source_times
+    assert all(row["serving_updated_at"] is None for row in stored)
+    assert [record.source_updated_at for record in records] == [
+        old_source_time + index for index in range(len(records))
+    ]
+    assert all(record.serving_updated_at == 123 for record in records)
+
+
+def test_landing_batch_object_refreshes_source_time(monkeypatch):
+    fake_session = FakeSession(attach_df_timing=False)
+    monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
+    monkeypatch.setattr(sdk_time, "now_ms", lambda: 1_900_000_000_456)
+    record = LandingRecord(
+        dataset_type="RL",
+        id="landing-1",
+        created_at=100,
+        source_updated_at=123,
+        job_id="job-123",
+    )
+    batch = LandingRecordBatch(records=[record])
+    client = WTGatewayClient(GatewayConfig(tables=TableConfig(landing_table="landing_test")))
+
+    client.ingest_landing_batch(batch)
+
+    assert fake_session.rows["landing_test"][0]["source_updated_at"] == 1_900_000_000_456
+    assert batch.records[0].source_updated_at == 123
+
+
 def test_landing_publish_time_normalization_reuses_already_clean_inputs(monkeypatch):
     fake_session = FakeSession(attach_df_timing=False)
     monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
@@ -1548,9 +1624,18 @@ def test_landing_upsert_passes_through_custom_match_columns(monkeypatch):
     assert fake_session.last_upsert_kwargs["columns"] == ["job_id", "session_id", "id"]
 
 
-def test_landing_partial_upsert_submits_only_provided_columns(monkeypatch):
+@pytest.mark.parametrize(
+    ("touch_source_updated_at", "expected_source_updated_at"),
+    [(True, 1_900_000_000_456), (False, 123)],
+)
+def test_landing_partial_upsert_submits_only_provided_columns(
+    monkeypatch,
+    touch_source_updated_at,
+    expected_source_updated_at,
+):
     fake_session = FakeSession(attach_df_timing=False)
     monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
+    monkeypatch.setattr(sdk_time, "now_ms", lambda: 1_900_000_000_456)
     client = WTGatewayClient(GatewayConfig(tables=TableConfig(landing_table="landing_test")))
     fake_session.rows["landing_test"] = [
         {
@@ -1569,6 +1654,7 @@ def test_landing_partial_upsert_submits_only_provided_columns(monkeypatch):
         dataset_type="RL",
         id="landing-1",
         created_at=100,
+        source_updated_at=123,
         job_id="job-123",
         is_terminal=True,
         step_reward=0.5,
@@ -1577,12 +1663,20 @@ def test_landing_partial_upsert_submits_only_provided_columns(monkeypatch):
         dataset_type="RL",
         id="landing-missing",
         created_at=100,
+        source_updated_at=123,
         job_id="job-123",
         is_terminal=True,
         step_reward=0.5,
     )
 
-    client.upsert_landing_batch([record, other_key_record], insert_missing=False)
+    write_kwargs = (
+        {} if touch_source_updated_at else {"touch_source_updated_at": False}
+    )
+    client.upsert_landing_batch(
+        [record, other_key_record],
+        insert_missing=False,
+        **write_kwargs,
+    )
 
     kwargs = fake_session.last_upsert_kwargs
     assert kwargs["insert_missing"] is False
@@ -1607,7 +1701,9 @@ def test_landing_partial_upsert_submits_only_provided_columns(monkeypatch):
     assert stored[0]["is_terminal"] is True
     assert stored[0]["step_reward"] == 0.5
     assert stored[0]["created_at"] == 100
-    assert stored[0]["source_updated_at"] == record.source_updated_at
+    assert stored[0]["source_updated_at"] == expected_source_updated_at
+    assert record.source_updated_at == 123
+    assert other_key_record.source_updated_at == 123
 
 
 def test_landing_partial_upsert_rejects_heterogeneous_field_sets(monkeypatch):

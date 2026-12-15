@@ -71,6 +71,10 @@ SEARCH_TEXT_SOURCE_FIELDS = (
     "agent_model",
     "meta_json",
     "dataset_type",
+    "eval",
+    "role",
+    "dataset",
+    "analysis",
 )
 
 

@@ -394,6 +394,34 @@ def test_update_sessions_uses_larger_id_pages_with_bounded_payload_chunks(row_co
     assert all(query["checkout_latest"] is False for query in client.queries[1:])
 
 
+def test_update_sessions_large_and_small_pages_produce_identical_metrics():
+    rows = [
+        dict(landing_row(JOB_ID, "s1", step, step * 10), id=f"r-{step:02d}")
+        for step in range(1, 8)
+    ]
+    outcomes = []
+    query_counts = []
+    for landing_page_size, landing_id_page_size in [(1, 2), (1000, 10000)]:
+        client = FakeClient(landing_rows=rows)
+        store = FakeStore()
+        service = TrajectoryStatsService(client, store)
+
+        result = service.update_sessions(
+            [(JOB_ID, "s1")],
+            updated_at_ms=UPDATED_AT_MS,
+            landing_page_size=landing_page_size,
+            landing_id_page_size=landing_id_page_size,
+        )
+
+        outcomes.append((result, store.session_writes, store.category_writes))
+        query_counts.append(len(client.queries))
+        assert client.queries[0]["checkout_latest"] is True
+        assert all(query["checkout_latest"] is False for query in client.queries[1:])
+
+    assert outcomes[0] == outcomes[1]
+    assert query_counts[0] > query_counts[1]
+
+
 def test_update_sessions_does_not_write_partial_results_when_later_page_fails():
     rows = [
         landing_row(JOB_ID, "s1", 1, 10),

@@ -21,6 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--session-id", nargs="+", required=True)
     parser.add_argument("--report-dir", required=True)
+    parser.add_argument("--landing-page-size", type=int, default=100)
+    parser.add_argument("--landing-id-page-size", type=int, default=1000)
     parser.add_argument("--confirm-production", action="store_true")
     return parser
 
@@ -40,6 +42,10 @@ def _write_report(report_dir: str, payload: dict) -> None:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.landing_page_size <= 0:
+        raise SystemExit("--landing-page-size must be positive")
+    if args.landing_id_page_size <= 0:
+        raise SystemExit("--landing-id-page-size must be positive")
     if not args.confirm_production:
         raise SystemExit("session trajectory metrics require --confirm-production")
     table_config = TableConfig(
@@ -64,7 +70,12 @@ def main() -> int:
         store = TrajectoryStatsStore(db_uri=table_config.serving_db_uri)
         service = TrajectoryStatsService(client, store)
         payload["sessions_updated"] = service.update_session_metrics(
-            (args.job_id, session_id) for session_id in sorted(set(args.session_id))
+            (
+                (args.job_id, session_id)
+                for session_id in sorted(set(args.session_id))
+            ),
+            landing_page_size=args.landing_page_size,
+            landing_id_page_size=args.landing_id_page_size,
         )
         payload["status"] = "SUCCEEDED"
     except Exception as exc:

@@ -352,6 +352,8 @@ def _invoke(
     chunk_size=2,
     dry_run=True,
     profile="test",
+    stats_landing_page_size=100,
+    stats_landing_id_page_size=1000,
 ):
     return chunked.run_chunked_pipelines(
         pipelines,
@@ -362,6 +364,8 @@ def _invoke(
         sink_batch_size=9,
         report_dir=str(report_dir),
         chunk_size=chunk_size,
+        stats_landing_page_size=stats_landing_page_size,
+        stats_landing_id_page_size=stats_landing_id_page_size,
         dry_run=dry_run,
         confirm_production=True,
         rss_sample_interval_seconds=0.01,
@@ -762,6 +766,8 @@ def test_serving_chunks_finish_before_session_and_category_stats(
         chunk_size=1,
         dry_run=False,
         profile="production",
+        stats_landing_page_size=200,
+        stats_landing_id_page_size=2000,
     )
 
     assert exit_code == 0
@@ -773,6 +779,8 @@ def test_serving_chunks_finish_before_session_and_category_stats(
     stats_argv = popen.calls[-1]["argv"]
     assert stats_argv[2] == "wt_sdk.etl.cli.session_stats_worker"
     assert _session_ids(stats_argv) == ["s1"]
+    assert _argument(stats_argv, "--landing-page-size") == "200"
+    assert _argument(stats_argv, "--landing-id-page-size") == "2000"
     assert backend.stats_discover_calls == [["job-a"]]
     assert backend.category_update_calls == [[CATEGORY_KEY]]
     assert backend.category_key_reads == [
@@ -841,6 +849,90 @@ def test_session_stats_failure_resumes_without_replaying_serving(
     assert backend.stats_discover_calls == [["job-a"]]
     assert len(backend.category_update_calls) == 1
     assert second[0]["trajectory_stats"]["sessions_updated"] == 1
+
+
+def test_stats_page_size_changes_resume_legacy_plan_without_replaying_success(
+    tmp_path,
+    backend,
+    popen,
+):
+    backend.sessions[SERVING.name] = {
+        SessionKey("job-a", "s1"),
+        SessionKey("job-a", "s2"),
+        SessionKey("job-a", "s3"),
+    }
+    stats_attempts = 0
+
+    def fail_second_stats(argv, _index):
+        nonlocal stats_attempts
+        if argv[2] == "wt_sdk.etl.cli.session_stats_worker":
+            stats_attempts += 1
+            if stats_attempts == 2:
+                return {"report_kind": "failed"}
+        return {}
+
+    popen.behavior = fail_second_stats
+    first, first_exit = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        chunk_size=1,
+        dry_run=False,
+        profile="production",
+    )
+
+    assert first_exit == 1
+    state_path = Path(tmp_path) / "chunk_state.json"
+    first_state = json.loads(state_path.read_text())
+    assert len(first_state["plans"]) == 1
+    plan_id = next(iter(first_state["plans"]))
+    first_plan = first_state["plans"][plan_id]
+    assert [chunk["status"] for chunk in first_plan["chunks"]] == ["SUCCEEDED"] * 3
+    assert [
+        chunk["status"] for chunk in first_plan["trajectory_stats"]["chunks"]
+    ] == ["SUCCEEDED", "FAILED", "PENDING"]
+    # Page sizes are runtime knobs, so this state is compatible with older runs
+    # that have no pagination fields in their plan or chunk records.
+    assert "stats_landing" not in state_path.read_text()
+
+    popen.behavior = None
+    second, second_exit = _invoke(
+        tmp_path,
+        [SERVING],
+        backend,
+        chunk_size=1,
+        dry_run=False,
+        profile="production",
+        stats_landing_page_size=1000,
+        stats_landing_id_page_size=10000,
+    )
+
+    assert second_exit == 0
+    second_state = json.loads(state_path.read_text())
+    assert list(second_state["plans"]) == [plan_id]
+    second_plan = second_state["plans"][plan_id]
+    assert [chunk["attempt"] for chunk in second_plan["chunks"]] == [1, 1, 1]
+    assert [
+        chunk["attempt"] for chunk in second_plan["trajectory_stats"]["chunks"]
+    ] == [1, 2, 1]
+    stats_argv = [
+        call["argv"]
+        for call in popen.calls
+        if call["argv"][2] == "wt_sdk.etl.cli.session_stats_worker"
+    ]
+    assert [_session_ids(argv) for argv in stats_argv] == [
+        ["s1"],
+        ["s2"],
+        ["s2"],
+        ["s3"],
+    ]
+    for argv in stats_argv[-2:]:
+        assert _argument(argv, "--landing-page-size") == "1000"
+        assert _argument(argv, "--landing-id-page-size") == "10000"
+    assert len(popen.calls) == 7
+    assert backend.stats_discover_calls == [["job-a"]]
+    assert first[0]["trajectory_stats"]["sessions_updated"] == 1
+    assert second[0]["trajectory_stats"]["sessions_updated"] == 3
 
 
 def test_category_failure_retries_only_affected_category_update(tmp_path, backend, popen):

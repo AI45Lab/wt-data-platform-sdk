@@ -5,7 +5,7 @@ import pytest
 
 from wt_sdk.etl import (
     BuildChosenTraceStage,
-    BuildSearchTextStage,
+    CheckTrajectoryStage,
     DeriveJobTagsStage,
     ETLStage,
     FreeCotStage,
@@ -45,6 +45,10 @@ def _row(**updates):
         "is_session_completed": True,
         "is_trainable": True,
         "meta_json": json.dumps({"provider_messages": []}),
+        "eval": None,
+        "role": None,
+        "dataset": None,
+        "analysis": None,
         "tags": None,
         "env_id": "env-1",
         "job_id": "dataset#harness#model#task#20260805#owner#extra",
@@ -85,11 +89,12 @@ def test_canonical_serving_pipeline_builds_trace_and_tags_then_search_text():
     pipeline = load_pipeline("landing_to_serving_pipeline")
 
     assert [stage.name for stage in pipeline.ordered_stages] == [
+        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
     ]
-    assert pipeline.version == "3"
+    assert pipeline.version == "4"
     assert pipeline.input_scope is PipelineInputScope.MATCHED_ROWS
 
     result = pipeline.process_session([_row()])
@@ -104,8 +109,10 @@ def test_canonical_serving_pipeline_builds_trace_and_tags_then_search_text():
     ]
     assert serving.search_text == "\n".join(
         [
-            '[{"role":"user","content":"raw"},'
-            '{"role":"assistant","content":"answer"}]',
+            (
+                '[{"role":"user","content":"raw"},'
+                '{"role":"assistant","content":"answer"}]'
+            ),
             "opencode-model",
             json.dumps({"provider_messages": []}),
             "trajectory",
@@ -118,6 +125,45 @@ def test_canonical_serving_pipeline_builds_trace_and_tags_then_search_text():
     assert serving.tags == ["dataset", "harness", "model", "task"]
     assert serving.source_updated_at == 1_754_000_000_000
     assert serving.serving_updated_at is None
+
+
+def test_trajectory_check_warning_does_not_block_downstream_serving_stages():
+    result = load_pipeline("landing_to_serving_pipeline").process_session(
+        [_row(response=json.dumps({"role": "unsupported", "content": "bad"}))]
+    )
+
+    assert result.successful_rows == 1
+    assert result.failures == ()
+    assert len(result.serving_records) == 1
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert warning.stage_name == "check_trajectory"
+    assert warning.warning_type == "TrajectoryValidation"
+    assert "record 'row-1'" in warning.message
+    assert "unsupported message role" in warning.message
+
+
+def test_trajectory_check_internal_error_does_not_block_downstream_serving_stages(
+    monkeypatch,
+):
+    def fail_validation(*args):
+        raise RuntimeError("validator unavailable")
+
+    monkeypatch.setattr(
+        "wt_sdk.etl.stages.trajectory_check._trajectory_errors",
+        fail_validation,
+    )
+
+    result = load_pipeline("landing_to_serving_pipeline").process_session([_row()])
+
+    assert result.successful_rows == 1
+    assert result.failures == ()
+    assert len(result.serving_records) == 1
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert warning.stage_name == "check_trajectory"
+    assert warning.warning_type == "TrajectoryCheckUnavailable"
+    assert "RuntimeError: validator unavailable" in warning.message
 
 
 def test_public_validate_dag_returns_topological_order_without_pipeline_run():
@@ -199,6 +245,7 @@ def test_describe_dag_returns_machine_readable_stage_inventory():
     assert description["pipeline_name"] == "landing_to_serving_pipeline"
     assert description["input_scope"] == "matched_rows"
     assert description["execution_order"] == [
+        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
@@ -207,9 +254,10 @@ def test_describe_dag_returns_machine_readable_stage_inventory():
         {"from": "build_chosen_trace", "to": "build_search_text"},
         {"from": "derive_job_tags", "to": "build_search_text"},
     ]
-    assert description["stages"][0]["output_fields"] == ["chosen_trace"]
-    assert description["stages"][1]["output_fields"] == ["tags"]
-    assert description["stages"][2]["output_fields"] == ["search_text"]
+    assert description["stages"][0]["output_fields"] == []
+    assert description["stages"][1]["output_fields"] == ["chosen_trace"]
+    assert description["stages"][2]["output_fields"] == ["tags"]
+    assert description["stages"][3]["output_fields"] == ["search_text"]
 
 
 def test_canonical_serving_pipeline_skips_session_when_no_stage_selects_rows():
@@ -287,6 +335,7 @@ def test_builtin_factories_are_no_argument_cli_factories():
     landing = load_pipeline("landing_enrichment_pipeline")
 
     assert [stage.name for stage in serving.ordered_stages] == [
+        "check_trajectory",
         "build_chosen_trace",
         "derive_job_tags",
         "build_search_text",
@@ -695,3 +744,59 @@ def test_session_scope_validation_rejects_invalid_cursor_fields(field, value):
 
     with pytest.raises(SessionValidationError, match=field):
         pipeline.process_session([_row(**{field: value})])
+
+
+def test_chat_accepts_content_when_schema_allows():
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "refusal": "I cannot help with that request.",
+    }
+    record = _row(response=json.dumps(assistant))
+
+    assert CheckTrajectoryStage().transform_session((record,), None) == {}
+
+
+def test_chat_missing_content_emits_semantic_validation_warning():
+    assistant = {"role": "assistant", "refusal": "I cannot help with that request."}
+    record = _row(response=json.dumps(assistant))
+
+    result = load_pipeline("landing_to_serving_pipeline").process_session([record])
+
+    assert result.successful_rows == 1
+    assert result.failures == ()
+    assert len(result.warnings) == 1
+    assert result.warnings[0].warning_type == "TrajectoryValidation"
+    assert "has neither content nor tool_calls" in result.warnings[0].message
+
+
+@pytest.mark.parametrize(
+    "assistant",
+    [
+        {"role": "assistant", "content": None, "refusal": refusal}
+        for refusal in ["I cannot help with that request.", None, "", "   "]
+    ]
+    + [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "Read", "arguments": "{}"},
+                }
+            ],
+        }
+    ],
+)
+def test_chat_null_content_emits_schema_validation_warning(assistant):
+    record = _row(response=json.dumps(assistant))
+
+    result = load_pipeline("landing_to_serving_pipeline").process_session([record])
+
+    assert result.successful_rows == 1
+    assert result.failures == ()
+    assert len(result.warnings) == 1
+    assert result.warnings[0].warning_type == "TrajectoryValidation"
+    assert "content: None is not valid" in result.warnings[0].message
