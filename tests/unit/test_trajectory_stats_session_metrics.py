@@ -248,6 +248,45 @@ def test_cache_read_tokens_are_not_added_to_requested_total():
     assert_metric(result, "total_tokens", 105, METRIC_STATUS_VALID)
 
 
+def test_non_200_requests_are_excluded_from_all_metrics():
+    rows = [
+        landing_row(
+            1,
+            meta={"status_code": "200", "prompt_tokens": 10, "completion_tokens": 2},
+            response={"role": "assistant", "tool_calls": [{}]},
+        ),
+        landing_row(
+            255,
+            meta={"status_code": 504, "prompt_tokens": 999, "completion_tokens": 999},
+            response={"error": {"type": "upstream_timeout"}},
+        ),
+        landing_row(
+            300,
+            meta={
+                "env_state": {"status_code": 502},
+                "prompt_tokens": 999,
+                "completion_tokens": 999,
+            },
+            response={"role": "assistant", "tool_calls": [{}, {}]},
+        ),
+        landing_row(
+            301,
+            meta={
+                "telemetry": {"status_code": 500},
+                "prompt_tokens": 999,
+                "completion_tokens": 999,
+            },
+            response={"role": "assistant", "tool_calls": [{}, {}, {}]},
+        ),
+    ]
+
+    result = compute(rows)
+
+    assert_metric(result, "total_tokens", 12, METRIC_STATUS_VALID)
+    assert_metric(result, "total_steps", 1, METRIC_STATUS_VALID)
+    assert_metric(result, "tool_calls", 1, METRIC_STATUS_VALID)
+
+
 def test_token_missing_in_one_request_marks_only_token_incomplete():
     rows = [
         landing_row(

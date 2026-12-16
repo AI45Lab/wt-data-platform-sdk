@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
+from loguru import logger
+
 import wt_sdk._time as sdk_time
 
 from .aggregation import aggregate_category_metrics
@@ -343,7 +345,18 @@ class TrajectoryStatsService:
                                     f"landing row belongs to shard {row_shard!r}, "
                                     f"not queried shard {sub_job_id!r}"
                                 )
-                            accumulators[(job_id, session_id)].add_row(row)
+                            non_200_statuses = accumulators[
+                                (job_id, session_id)
+                            ].add_row(row)
+                            if non_200_statuses:
+                                logger.warning(
+                                    "TrajStatusNon200 job_id={} session_id={} "
+                                    "record_id={} status_codes={}",
+                                    job_id,
+                                    session_id,
+                                    row["id"],
+                                    list(non_200_statuses),
+                                )
                     if len(page_ids) < landing_id_page_size:
                         break
 
