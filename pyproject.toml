@@ -71,8 +71,8 @@ exclude = [
 
 [tool.setuptools.package-data]
 "wt_sdk.etl.tools" = [
-    "schema/openai_chat.json",
-    "schema/openai_responses.json"
+    "schema/chat.json",
+    "schema/response.json"
 ]
 
 [tool.black]

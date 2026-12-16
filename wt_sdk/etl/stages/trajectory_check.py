@@ -1,4 +1,4 @@
-"""Validate the final conversation in a trajectory session.
+"""Validate the input messages and final output in a trajectory session.
 
 Item shape is validated by the JSON specs bundled in ``tools/schema``; this
 module only owns the rules that span messages (pairing, ordering, roles).
@@ -19,32 +19,8 @@ from ..exceptions import StageTransformError
 from ..stage import ETLStage, Session, SessionPatch, StageContext
 
 _SPEC_FILES = {
-    "chat": "openai_chat.json",
-    "response": "openai_responses.json",
-}
-# The bundled specs model variants with oneOf plus a `discriminator`. Dispatching
-# on the discriminator keeps every schema error attached to the field that broke
-# instead of collapsing into "is not valid under any of the given schemas".
-_CHAT_ROLE_SCHEMAS = {
-    "developer": "ChatCompletionRequestDeveloperMessage",
-    "system": "ChatCompletionRequestSystemMessage",
-    "user": "ChatCompletionRequestUserMessage",
-    "assistant": "ChatCompletionRequestAssistantMessage",
-    "tool": "ChatCompletionRequestToolMessage",
-    "function": "ChatCompletionRequestFunctionMessage",
-}
-_RESPONSE_ITEM_SCHEMAS = {
-    "function_call": "FunctionToolCall",
-    "function_call_output": "FunctionCallOutputItemParam",
-    "reasoning": "ReasoningItem",
-    "compaction": "CompactionSummaryItemParam",
-}
-# Definitions the code addresses by name; a spec missing one is broken, not a
-# bad record, so it is caught while loading instead of per record.
-_SPEC_REQUIRED_SCHEMAS = {
-    "chat": set(_CHAT_ROLE_SCHEMAS.values()) | {"ChatCompletionRequestMessage"},
-    "response": set(_RESPONSE_ITEM_SCHEMAS.values())
-    | {"InputMessage", "OutputMessage", "Item", "ItemReferenceParam"},
+    "chat": "chat.json",
+    "response": "response.json",
 }
 # Bounded diagnostics keep one pathological record from producing a megabyte
 # long StageTransformError message in logs and failure records.
@@ -56,7 +32,7 @@ class CheckTrajectoryStage(ETLStage):
     """Check the last record and report issues without blocking downstream stages."""
 
     name = "check_trajectory"
-    version = "3"
+    version = "2"
     required_fields = ("id", "messages", "response", "job_id", "is_session_completed")
     output_fields = ()
     dependencies = ()
@@ -82,10 +58,9 @@ class CheckTrajectoryStage(ETLStage):
             messages = _decode_json(record.get("messages"), "messages", record_id)
             response = _decode_json(record.get("response"), "response", record_id)
             _require_messages(messages, record_id)
-            response_items = _normalize_response_items(response, record_id)
-            conversation = [*messages, *response_items]
             api_format = "response" if "codex" in job_id.lower() else "chat"
-            errors = _validate_conversation(conversation, api_format)
+            _require_response(response, api_format, record_id)
+            errors = _validate_conversation(messages, response, api_format)
             if errors:
                 details = _describe_errors(errors)
                 context.warn(
@@ -137,21 +112,22 @@ def _require_messages(messages: object, record_id: str) -> None:
         )
 
 
-def _normalize_response_items(response: object, record_id: str) -> list[Mapping[str, Any]]:
-    """Validate the response and normalize it to a non-empty list of items."""
-    if isinstance(response, Mapping):
-        return [response]
-    if (
-        isinstance(response, list)
-        and response
-        and all(isinstance(item, Mapping) for item in response)
-    ):
-        return response
-    raise StageTransformError(
-        f"response must be a JSON object or a non-empty JSON array of objects "
-        f"for record {record_id!r}",
-        record_id=record_id,
-    )
+def _require_response(response: object, api_format: str, record_id: str) -> None:
+    if api_format == "chat":
+        valid = isinstance(response, Mapping)
+        expected = "a JSON object"
+    else:
+        valid = (
+            isinstance(response, list)
+            and response
+            and all(isinstance(item, Mapping) for item in response)
+        )
+        expected = "a non-empty JSON array of objects"
+    if not valid:
+        raise StageTransformError(
+            f"response must be {expected} for record {record_id!r}",
+            record_id=record_id,
+        )
 
 
 def _describe_errors(errors: Sequence[Mapping[str, str]]) -> str:
@@ -173,41 +149,34 @@ class _SpecError(StageTransformError):
 
 
 class _Spec:
-    """Validate one item against one definition bundled with the spec file.
+    """Validate complete input and output values against one bundled spec."""
 
-    The definitions live in a top level ``schemas`` object and point at each
-    other with document relative ``#/schemas/...`` references. Such a reference
-    only resolves while the validator's root is that whole document, so each
-    validator keeps the definitions as its root and validates through ``$ref``.
-    """
-
-    def __init__(self, path: str, required: set[str]) -> None:
+    def __init__(self, path: str) -> None:
         with open(path, encoding="utf-8") as file:
             document = json.load(file)
 
-        definitions = document.get("schemas") if isinstance(document, Mapping) else None
-        if not definitions:
-            raise _SpecError(f"schema spec {path!r} has no 'schemas' object")
-        missing = required - set(definitions)
-        if missing:
-            raise _SpecError(f"schema spec {path!r} is missing {', '.join(sorted(missing))}")
+        if not isinstance(document, Mapping):
+            raise _SpecError(f"schema spec {path!r} must be an object")
 
         self._validators: dict[str, Any] = {}
-        for name, definition in definitions.items():
+        for section in ("input", "output"):
+            schema = document.get(section)
+            if not isinstance(schema, Mapping) or not schema:
+                raise _SpecError(f"schema spec {path!r} has no {section!r} object")
             try:
-                Draft202012Validator.check_schema(definition)
+                Draft202012Validator.check_schema(schema)
             except SchemaError as exc:
                 raise _SpecError(
-                    f"schema spec {path!r} definition {name!r} is invalid: {exc.message}"
+                    f"schema spec {path!r} section {section!r} is invalid: {exc.message}"
                 ) from exc
-            self._validators[name] = Draft202012Validator(
-                {"schemas": definitions, "$ref": f"#/schemas/{name}"}
+            self._validators[section] = Draft202012Validator(
+                {**document, "$ref": f"#/{section}"}
             )
 
-    def validate(self, data: Any, schema_name: str) -> list[str]:
-        validator = self._validators.get(schema_name)
+    def validate(self, data: Any, section: str) -> list[str]:
+        validator = self._validators.get(section)
         if validator is None:
-            raise _SpecError(f"schema {schema_name!r} is not defined in the spec")
+            raise _SpecError(f"schema section {section!r} is not defined in the spec")
         return [self._format_error(error) for error in validator.iter_errors(data)]
 
     @staticmethod
@@ -216,9 +185,9 @@ class _Spec:
 
         jsonschema reports only "is not valid under any of the given schemas" for a
         failing oneOf/anyOf and keeps the field level reasons in ``error.context``,
-        so descend into the deepest branch. A union of ``{"required": [field]}``
-        branches is the JSON Schema idiom for "at least one of these keys" and is
-        rendered as such rather than naming a single branch.
+        so descend through the most relevant branches. A union of
+        ``{"required": [field]}`` branches is the JSON Schema idiom for "at least
+        one of these keys" and is rendered as such rather than naming a single branch.
         """
         while error.context:
             alternatives: list[str] = []
@@ -234,15 +203,39 @@ class _Spec:
                     alternatives.append(str(required[0]))
             if alternatives:
                 return "has none of: " + ", ".join(alternatives)
-            # At equal depth a missing field explains more than a mismatched one,
-            # because oneOf also reports every rejected variant's type enum.
-            error = max(
+            union_path = tuple(error.absolute_path)
+            error = min(
                 error.context,
-                key=lambda child: (len(child.absolute_path), child.validator == "required"),
+                key=lambda child: _error_branch_relevance(child, union_path),
             )
 
         path = ".".join(str(part) for part in error.absolute_path)
         return f"{path}: {error.message}" if path else error.message
+
+
+def _error_branch_relevance(error: Any, union_path: tuple[Any, ...]) -> tuple[int, int, int]:
+    """Rank the best error in a branch by shape, discriminator, and specificity."""
+    while error.context:
+        nested_path = tuple(error.absolute_path)
+        error = min(
+            error.context,
+            key=lambda child: _error_branch_relevance(child, nested_path),
+        )
+
+    path = tuple(error.absolute_path)
+    container_mismatch = int(error.validator == "type" and path == union_path)
+    discriminator_error = int(
+        bool(path)
+        and path[-1] in ("type", "role")
+        and error.validator in ("const", "enum", "type")
+    )
+    if (
+        error.validator == "required"
+        and isinstance(error.instance, Mapping)
+        and {"type", "role"}.intersection(set(error.validator_value).difference(error.instance))
+    ):
+        discriminator_error = 1
+    return container_mismatch, discriminator_error, -len(path)
 
 
 @cache
@@ -255,21 +248,23 @@ def _load_spec(api_format: str) -> _Spec:
         raise ValueError(f"unsupported api_format {api_format!r}") from None
     resource = files("wt_sdk.etl.tools") / "schema" / filename
     with as_file(resource) as path:
-        return _Spec(str(path), _SPEC_REQUIRED_SCHEMAS[api_format])
+        return _Spec(str(path))
 
 
-def _validate_conversation(items: Sequence[Mapping[str, Any]], api_format: str) -> list[dict[str, str]]:
-    """Validate the concatenated conversation one item at a time.
-
-    The record fields have already been decoded and normalized, so the
-    validators below may index items directly.
-    """
+def _validate_conversation(
+    messages: Sequence[Mapping[str, Any]],
+    response: Any,
+    api_format: str,
+) -> list[dict[str, str]]:
+    """Validate input and output separately, then check their shared trajectory rules."""
     spec = _load_spec(api_format)
     errors: list[dict[str, str]] = []
+    _add_schema_errors(spec, messages, "input", errors)
+    _add_schema_errors(spec, response, "output", errors)
     if api_format == "chat":
-        _validate_chat_conversation(items, spec, errors)
+        _validate_chat_conversation(messages, response, errors)
     else:
-        _validate_response_conversation(items, spec, errors)
+        _validate_response_conversation(messages, response, errors)
     return errors
 
 
@@ -278,232 +273,161 @@ def _make_error(path: str, message: str, source: str) -> dict[str, str]:
 
 
 def _add_schema_errors(
-    spec: Any,
-    item: Any,
-    schema_name: str,
-    path: str,
+    spec: _Spec,
+    data: Any,
+    section: str,
     errors: list[dict[str, str]],
 ) -> None:
-    for message in spec.validate(item, schema_name):
-        errors.append(_make_error(path, message, "llm-comply.schema"))
+    for message in spec.validate(data, section):
+        errors.append(_make_error(section, message, "jsonschema"))
 
 
 def _validate_chat_conversation(
-    items: Sequence[Mapping[str, Any]],
-    spec: Any,
+    messages: Sequence[Mapping[str, Any]],
+    response: Mapping[str, Any],
     errors: list[dict[str, str]],
 ) -> None:
     known_calls: dict[str, str] = {}
     responded_calls: set[str] = set()
     pending_calls: dict[str, str] = {}
-    final_index = len(items) - 1
 
-    for index, item in enumerate(items):
-        path = f"messages[{index}]"
-        role = item.get("role")
+    for section, items in (("input", messages), ("output", (response,))):
+        for index, item in enumerate(items):
+            path = f"input[{index}]" if section == "input" else "output"
+            is_final = section == "output"
+            role = item.get("role")
 
-        if isinstance(role, str) and role in _CHAT_ROLE_SCHEMAS:
-            _add_schema_errors(spec, item, _CHAT_ROLE_SCHEMAS[role], path, errors)
-        else:
-            # Unknown roles fall through to the union, which rejects them.
-            _add_schema_errors(spec, item, "ChatCompletionRequestMessage", path, errors)
-
-        if index == 0 and role not in ("system", "developer", "user"):
-            errors.append(
-                _make_error(
-                    f"{path}.role",
-                    "conversation must start with a system, developer, or user message, "
-                    f"got {role!r}",
-                    "trajectory",
-                )
-            )
-
-        if role == "tool":
-            call_id = item.get("tool_call_id")
-            if isinstance(call_id, str) and call_id.strip():
-                if call_id not in known_calls:
-                    errors.append(
-                        _make_error(
-                            f"{path}.tool_call_id",
-                            "no preceding assistant tool call matches",
-                            "trajectory",
-                        )
-                    )
-                elif call_id in responded_calls:
-                    errors.append(
-                        _make_error(
-                            f"{path}.tool_call_id",
-                            f"duplicate response for tool call {call_id!r}",
-                            "trajectory",
-                        )
-                    )
-                else:
-                    responded_calls.add(call_id)
-                    pending_calls.pop(call_id, None)
-
-        # A tool response must arrive before the conversation moves on. Calls
-        # declared by the final response are intentionally exempt: the model is
-        # allowed to end a trajectory by asking for a tool.
-        if role != "tool" and pending_calls:
-            for call_id, call_path in pending_calls.items():
-                errors.append(
-                    _make_error(
-                        call_path,
-                        f"tool call {call_id!r} has no matching tool response",
-                        "trajectory",
-                    )
-                )
-            pending_calls.clear()
-
-        if role == "assistant" and isinstance(item.get("tool_calls"), list):
-            for call_index, call in enumerate(item["tool_calls"]):
-                call_path = f"{path}.tool_calls[{call_index}]"
-                if not isinstance(call, Mapping):
-                    continue
-                call_id = call.get("id")
+            if role == "tool":
+                call_id = item.get("tool_call_id")
                 if isinstance(call_id, str) and call_id.strip():
-                    if call_id in known_calls:
+                    if call_id not in known_calls:
                         errors.append(
                             _make_error(
-                                f"{call_path}.id",
-                                f"duplicate tool call ID {call_id!r}",
+                                f"{path}.tool_call_id",
+                                "no preceding assistant tool call matches",
+                                "trajectory",
+                            )
+                        )
+                    elif call_id in responded_calls:
+                        errors.append(
+                            _make_error(
+                                f"{path}.tool_call_id",
+                                f"duplicate response for tool call {call_id!r}",
                                 "trajectory",
                             )
                         )
                     else:
-                        known_calls[call_id] = f"{call_path}.id"
-                        if index != final_index:
-                            pending_calls[call_id] = f"{call_path}.id"
+                        responded_calls.add(call_id)
+                        pending_calls.pop(call_id, None)
 
-    role = items[final_index].get("role")
-    if role != "assistant":
-        errors.append(
-            _make_error(
-                f"messages[{final_index}].role",
-                f"final response must be an assistant message, got {role!r}",
-                "trajectory",
-            )
-        )
+            # A tool response must arrive before the conversation moves on. Calls
+            # declared by the final response are intentionally exempt: the model is
+            # allowed to end a trajectory by asking for a tool.
+            if role != "tool" and pending_calls:
+                for call_id, call_path in pending_calls.items():
+                    errors.append(
+                        _make_error(
+                            call_path,
+                            f"tool call {call_id!r} has no matching tool response",
+                            "trajectory",
+                        )
+                    )
+                pending_calls.clear()
 
+            if role == "assistant" and isinstance(item.get("tool_calls"), list):
+                for call_index, call in enumerate(item["tool_calls"]):
+                    call_path = f"{path}.tool_calls[{call_index}]"
+                    if not isinstance(call, Mapping):
+                        continue
+                    call_id = call.get("id")
+                    if isinstance(call_id, str) and call_id.strip():
+                        if call_id in known_calls:
+                            errors.append(
+                                _make_error(
+                                    f"{call_path}.id",
+                                    f"duplicate tool call ID {call_id!r}",
+                                    "trajectory",
+                                )
+                            )
+                        else:
+                            known_calls[call_id] = f"{call_path}.id"
+                            if not is_final:
+                                pending_calls[call_id] = f"{call_path}.id"
 
-def _response_schema_name(item: Mapping[str, Any], item_type: Any) -> str:
-    """Return the `Item` variant this item claims to be, or the union."""
-    if isinstance(item_type, str) and item_type in _RESPONSE_ITEM_SCHEMAS:
-        return _RESPONSE_ITEM_SCHEMAS[item_type]
-    if item_type == "message":
-        # InputMessage and OutputMessage only differ by role.
-        return "OutputMessage" if item.get("role") == "assistant" else "InputMessage"
-    if (
-        item_type in (None, "item_reference")
-        and "id" in item
-        and set(item).issubset({"type", "id"})
-    ):
-        return "ItemReferenceParam"
-    # Unknown or absent type: the union rejects it with a schema error.
-    return "Item"
 
 
 def _validate_response_conversation(
-    items: Sequence[Mapping[str, Any]],
-    spec: Any,
+    messages: Sequence[Mapping[str, Any]],
+    response: Sequence[Mapping[str, Any]],
     errors: list[dict[str, str]],
 ) -> None:
     known_calls: dict[str, str] = {}
     responded_calls: set[str] = set()
     pending_calls: dict[str, str] = {}
-    final_index = len(items) - 1
+    final_index = len(response) - 1
 
-    for index, item in enumerate(items):
-        path = f"input[{index}]"
-        item_type = item.get("type")
-        schema_name = _response_schema_name(item, item_type)
-        _add_schema_errors(spec, item, schema_name, path, errors)
+    for section, items in (("input", messages), ("output", response)):
+        for index, item in enumerate(items):
+            path = f"{section}[{index}]"
+            is_final = section == "output" and index == final_index
+            item_type = item.get("type")
 
-        # Calls and their outputs may arrive in parallel batches, so pending
-        # calls only expire when an unrelated item type starts a new turn.
-        if item_type not in ("function_call", "function_call_output") and pending_calls:
-            for call_id, call_path in pending_calls.items():
-                errors.append(
-                    _make_error(
-                        call_path,
-                        f"function call {call_id!r} has no matching output",
-                        "trajectory",
-                    )
-                )
-            pending_calls.clear()
-
-        if item_type == "function_call":
-            call_id = item.get("call_id")
-            if isinstance(call_id, str) and call_id:
-                if call_id in known_calls:
+            # Calls and their outputs may arrive in parallel batches, so pending
+            # calls only expire when an unrelated item type starts a new turn.
+            if item_type not in ("function_call", "function_call_output") and pending_calls:
+                for call_id, call_path in pending_calls.items():
                     errors.append(
                         _make_error(
-                            f"{path}.call_id",
-                            f"duplicate function call ID {call_id!r}",
+                            call_path,
+                            f"function call {call_id!r} has no matching output",
                             "trajectory",
                         )
                     )
-                else:
-                    known_calls[call_id] = f"{path}.call_id"
-                    if index != final_index:
-                        pending_calls[call_id] = f"{path}.call_id"
+                pending_calls.clear()
 
-        if item_type == "function_call_output":
-            call_id = item.get("call_id")
-            if isinstance(call_id, str) and call_id:
-                if call_id not in known_calls:
-                    errors.append(
-                        _make_error(
-                            f"{path}.call_id",
-                            "no preceding function_call matches",
-                            "trajectory",
+            if item_type == "function_call":
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    if call_id in known_calls:
+                        errors.append(
+                            _make_error(
+                                f"{path}.call_id",
+                                f"duplicate function call ID {call_id!r}",
+                                "trajectory",
+                            )
                         )
-                    )
-                elif call_id in responded_calls:
-                    errors.append(
-                        _make_error(
-                            f"{path}.call_id",
-                            f"duplicate output for function call {call_id!r}",
-                            "trajectory",
+                    else:
+                        known_calls[call_id] = f"{path}.call_id"
+                        if not is_final:
+                            pending_calls[call_id] = f"{path}.call_id"
+
+            if item_type == "function_call_output":
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    if call_id not in known_calls:
+                        errors.append(
+                            _make_error(
+                                f"{path}.call_id",
+                                "no preceding function_call matches",
+                                "trajectory",
+                            )
                         )
-                    )
-                else:
-                    responded_calls.add(call_id)
-                    pending_calls.pop(call_id, None)
+                    elif call_id in responded_calls:
+                        errors.append(
+                            _make_error(
+                                f"{path}.call_id",
+                                f"duplicate output for function call {call_id!r}",
+                                "trajectory",
+                            )
+                        )
+                    else:
+                        responded_calls.add(call_id)
+                        pending_calls.pop(call_id, None)
 
     for call_id, call_path in pending_calls.items():
         errors.append(
             _make_error(call_path, f"function call {call_id!r} has no matching output", "trajectory")
         )
-
-    last = items[final_index]
-
-    if last.get("type") == "message":
-        role = last.get("role")
-        if role != "assistant":
-            errors.append(
-                _make_error(
-                    f"input[{final_index}].role",
-                    f"final response must be an assistant message, got {role!r}",
-                    "trajectory",
-                )
-            )
-        if last.get("status") != "completed":
-            errors.append(
-                _make_error(
-                    f"input[{final_index}].status",
-                    "final assistant message must have completed status",
-                    "trajectory",
-                )
-            )
-        if last.get("phase") not in (None, "final_answer"):
-            errors.append(
-                _make_error(
-                    f"input[{final_index}].phase",
-                    "final assistant message phase must be 'final_answer' or null",
-                    "trajectory",
-                )
-            )
 
 
 __all__ = ["CheckTrajectoryStage"]

@@ -1,4 +1,4 @@
-"""Offline coverage for final-conversation trajectory validation."""
+"""Offline coverage for input/output trajectory validation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from wt_sdk.etl import CheckTrajectoryStage, SessionKey, StageContext
-from wt_sdk.etl.exceptions import StageTransformError
 from wt_sdk.etl.stages.trajectory_check import _Spec, _SpecError, _validate_conversation
 
 
@@ -41,56 +40,75 @@ def _chat_record(
     }
 
 
-def _response_record() -> dict[str, object]:
-    return _chat_record(
-        job_id="dataset#CoDeX#model#task",
-        messages=[
+def _response_input_message() -> dict[str, object]:
+    return {
+        "type": "message",
+        "id": "msg-input-1",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "question"}],
+    }
+
+
+def _response_output_message(**overrides: object) -> dict[str, object]:
+    return {
+        "id": "msg-output-1",
+        "type": "message",
+        "role": "assistant",
+        "content": [
             {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "question"}],
+                "type": "output_text",
+                "text": "answer",
+                "annotations": [],
+                "logprobs": [],
             }
         ],
-        response={
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "answer"}],
-            "status": "completed",
-        },
+        "status": "completed",
+        **overrides,
+    }
+
+
+def _response_record(
+    *,
+    messages: object = None,
+    response: object = None,
+) -> dict[str, object]:
+    if messages is None:
+        messages = [_response_input_message()]
+    if response is None:
+        response = [_response_output_message()]
+    return _chat_record(
+        job_id="dataset#CoDeX#model#task",
+        messages=messages,
+        response=response,
     )
 
 
-def _assistant_message_with_phase(phase: object) -> dict[str, object]:
+def _reasoning_item(**overrides: object) -> dict[str, object]:
     return {
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": "answer"}],
-        "status": "completed",
-        "phase": phase,
-    }
-
-
-def _reasoning_item() -> dict[str, object]:
-    return {
+        "id": "rs-1",
         "type": "reasoning",
         "summary": [],
-        "content": [
-            {
-                "type": "reasoning_text",
-                "text": "Now verify GET /files/<id> serves Content-Type same value.",
-            }
-        ],
+        "content": [{"type": "reasoning_text", "text": "Check the result."}],
         "encrypted_content": None,
-        "internal_chat_message_metadata_passthrough": {
-            "turn_id": "01a25bb9-769c-7c12-9814-2bf39d488c18",
-        },
+        "status": "completed",
+        **overrides,
     }
 
 
-def _assistant_with_tool_call_id(call_id: object) -> dict[str, object]:
+def _function_call(call_id: str = "call-1") -> dict[str, object]:
+    return {
+        "type": "function_call",
+        "id": "fc-1",
+        "call_id": call_id,
+        "name": "lookup",
+        "arguments": "{}",
+    }
+
+
+def _chat_assistant_with_tool_call(call_id: object = "call-1") -> dict[str, object]:
     return {
         "role": "assistant",
-        "content": "answer",
+        "content": "",
         "tool_calls": [
             {
                 "id": call_id,
@@ -99,13 +117,6 @@ def _assistant_with_tool_call_id(call_id: object) -> dict[str, object]:
             }
         ],
     }
-
-
-def _chat_errors_for_message(message: dict[str, object]) -> list[dict[str, str]]:
-    conversation = [{"role": "user", "content": "question"}, message]
-    if message["role"] == "tool":
-        conversation.append({"role": "assistant", "content": "answer"})
-    return _validate_conversation(conversation, "chat")
 
 
 def _validation_warning(record: dict[str, object], expected: str) -> str:
@@ -131,6 +142,7 @@ def _assert_valid_session(*records: dict[str, object]) -> None:
 def test_valid_chat_conversation_returns_no_patch_or_warning():
     stage = CheckTrajectoryStage()
 
+    assert stage.version == "2"
     assert stage.output_fields == ()
     _assert_valid_session(_chat_record())
 
@@ -166,8 +178,9 @@ def test_invalid_last_record_warns_with_its_id_and_error_details():
     assert len(context.emitted_warnings) == 1
     message = context.emitted_warnings[0].message
     assert "record 'last'" in message
-    assert "role: 'unsupported' is not one of" in message
-    assert "path=messages[1]," in message
+    assert "role:" in message
+    assert "assistant" in message
+    assert "path=output," in message
 
 
 def test_chat_schema_errors_emit_warning():
@@ -176,49 +189,21 @@ def test_chat_schema_errors_emit_warning():
     message = _validation_warning(record, "trajectory chat validation failed")
 
     assert "record 'row-1'" in message
+    assert "path=output," in message
 
 
 def test_response_history_function_call_without_output_warns():
-    record = _chat_record(
-        job_id="dataset#CoDeX#model#task",
-        messages=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "question"}],
-            },
-            {
-                "type": "function_call",
-                "id": "fc-1",
-                "call_id": "call-1",
-                "name": "lookup",
-                "arguments": "{}",
-            },
-        ],
-        response={
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "answer"}],
-        },
-    )
+    record = _response_record(messages=[_response_input_message(), _function_call()])
 
     message = _validation_warning(record, "has no matching output")
 
     assert "record 'row-1'" in message
     assert "trajectory response validation failed" in message
+    assert "path=input[1].call_id," in message
 
 
 def test_final_function_call_without_output_is_allowed():
-    record = _response_record()
-    record["response"] = json.dumps(
-        {
-            "type": "function_call",
-            "id": "fc-1",
-            "call_id": "call-1",
-            "name": "lookup",
-            "arguments": "{}",
-        }
-    )
+    record = _response_record(response=[_function_call()])
 
     _assert_valid_session(record)
 
@@ -264,243 +249,220 @@ def test_invalid_messages_shape_warns(messages: object):
     _validation_warning(record, "messages must be a non-empty JSON array")
 
 
-@pytest.mark.parametrize("response", [[], [1, 2], 5, True, json.dumps("text")])
-def test_invalid_response_shape_warns(response: object):
+@pytest.mark.parametrize("response", [[], [{"role": "assistant", "content": "answer"}], 5, True])
+def test_chat_response_must_be_an_object(response: object):
     record = _chat_record(response=response)
 
-    message = _validation_warning(record, "response must be a JSON object")
-
-    assert "record 'row-1'" in message
+    _validation_warning(record, "response must be a JSON object")
 
 
-def test_response_may_be_a_json_array():
-    record = _chat_record(
-        response=[
-            {"role": "assistant", "content": "answer"},
-            {"role": "assistant", "content": "more"},
-        ]
-    )
+@pytest.mark.parametrize("response", [{}, [], [1, 2], 5, True])
+def test_response_output_must_be_a_nonempty_array(response: object):
+    record = _response_record(response=response)
 
-    _assert_valid_session(record)
-
-
-def test_response_array_must_end_with_assistant_message():
-    record = _chat_record(
-        response=[
-            {"role": "assistant", "content": "answer"},
-            {"role": "user", "content": "not an answer"},
-        ]
-    )
-
-    _validation_warning(record, "final response must be an assistant message")
-
-
-def test_final_chat_response_must_be_assistant_message():
-    record = _chat_record(response={"role": "user", "content": "not an answer"})
-
-    _validation_warning(record, "final response must be an assistant message")
+    _validation_warning(record, "response must be a non-empty JSON array of objects")
 
 
 def test_chat_schema_errors_precede_business_errors():
-    errors = _validate_conversation([{"role": "assistant", "content": 42}], "chat")
+    errors = _validate_conversation(
+        [{"role": "user", "content": "question"}],
+        {"role": "user", "content": 42},
+        "chat",
+    )
 
-    assert [error["source"] for error in errors] == ["llm-comply.schema", "trajectory"]
+    assert [error["source"] for error in errors] == [
+        "jsonschema",
+        "jsonschema",
+        "trajectory",
+    ]
+    assert errors[0]["path"] == "output"
+    assert errors[1]["path"] == "output"
+    assert errors[2]["path"] == "output.role"
 
 
 def test_response_schema_errors_precede_business_errors():
-    conversation = [
-        {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "question"}],
-        },
-        {
-            "type": "function_call",
-            "call_id": "call-1",
-            "name": "lookup",
-            "arguments": "{}",
-        },
-        {"type": "message", "role": "assistant", "content": 42, "status": "completed"},
-    ]
+    output = _response_output_message(content=42, status="in_progress")
+    errors = _validate_conversation(
+        [_response_input_message(), _function_call()],
+        [output],
+        "response",
+    )
 
-    errors = _validate_conversation(conversation, "response")
-
-    assert errors[0]["source"] == "llm-comply.schema"
-    assert errors[-1]["source"] == "trajectory"
-    assert "has no matching output" in errors[-1]["message"]
+    assert errors[0]["source"] == "jsonschema"
+    assert errors[0]["path"] == "output"
+    assert [error["source"] for error in errors[1:]] == ["trajectory", "trajectory"]
+    assert errors[1]["path"] == "input[1].call_id"
+    assert errors[2]["path"] == "output[0].status"
 
 
-def test_response_final_message_must_be_assistant():
+def test_chat_output_uses_output_schema_instead_of_input_schema():
+    errors = _validate_conversation(
+        [{"role": "user", "content": "question"}, {"role": "assistant"}],
+        {"role": "assistant"},
+        "chat",
+    )
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "output"
+    assert errors[0]["source"] == "jsonschema"
+    assert "'content' is a required property" in errors[0]["message"]
+
+
+def test_response_input_message_is_rejected_by_output_schema():
+    item = _response_input_message()
+
+    errors = _validate_conversation([item], [item], "response")
+
+    assert any(error["path"] == "output" for error in errors)
+    assert any(error["path"] == "output[0].role" for error in errors)
+    assert any(error["path"] == "output[0].status" for error in errors)
+
+
+def test_response_overlapping_input_message_definitions_are_accepted():
+    item = _response_input_message()
+
+    assert _validate_conversation([item], [_response_output_message()], "response") == []
+
+
+def test_response_easy_text_input_message_is_accepted():
+    item = {"role": "user", "content": "question"}
+
+    assert _validate_conversation([item], [_response_output_message()], "response") == []
+
+
+def test_response_easy_assistant_history_is_accepted():
+    item = {"role": "assistant", "content": "previous answer"}
+
+    assert _validate_conversation([item], [_response_output_message()], "response") == []
+
+
+def test_response_schema_uses_anyof_for_both_input_message_unions():
+    path = Path(__file__).parents[2] / "tools" / "schema" / "response.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    definitions = document["input"]["$defs"]
+
+    regular = definitions["ResponseInput"]["items"]
+    media = definitions["ResponseMediaInputItem"]["anyOf"][1]
+    assert "anyOf" in regular and "oneOf" not in regular
+    assert "anyOf" in media and "oneOf" not in media
+
+
+def test_response_output_null_logprobs_is_rejected():
+    output = _response_output_message()
+    output["content"][0]["logprobs"] = None
+
+    errors = _validate_conversation([_response_input_message()], [output], "response")
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "output"
+    assert errors[0]["source"] == "jsonschema"
+    assert "logprobs" in errors[0]["message"]
+
+
+def test_response_output_null_reasoning_status_is_rejected():
+    reasoning = _reasoning_item(status=None)
+
+    errors = _validate_conversation(
+        [_response_input_message()],
+        [reasoning, _response_output_message()],
+        "response",
+    )
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "output"
+    assert errors[0]["source"] == "jsonschema"
+
+
+def test_response_history_reasoning_requires_id():
+    reasoning = _reasoning_item()
+    del reasoning["id"]
+
+    errors = _validate_conversation(
+        [_response_input_message(), reasoning],
+        [_response_output_message()],
+        "response",
+    )
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input"
+    assert errors[0]["source"] == "jsonschema"
+
+
+def test_response_history_output_message_requires_new_fields():
+    item = _response_output_message()
+    del item["id"]
+    del item["status"]
+
+    errors = _validate_conversation([item], [_response_output_message()], "response")
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input"
+    assert errors[0]["source"] == "jsonschema"
+
+
+def test_response_custom_tool_output_is_accepted():
     item = {
-        "type": "message",
-        "role": "user",
-        "content": [{"type": "input_text", "text": "not an answer"}],
+        "id": "ctco-1",
+        "type": "custom_tool_call_output",
+        "call_id": "call-1",
+        "output": "result",
         "status": "completed",
     }
 
-    errors = _validate_conversation([item], "response")
-
-    assert errors == [
-        {
-            "path": "input[0].role",
-            "message": "final response must be an assistant message, got 'user'",
-            "source": "trajectory",
-        }
-    ]
+    assert _validate_conversation([_response_input_message()], [item], "response") == []
 
 
-@pytest.mark.parametrize(
-    "status",
-    [pytest.param(None, id="missing"), "in_progress", "incomplete"],
-)
-def test_response_final_assistant_must_have_completed_status(status: object):
-    item = _assistant_message_with_phase(None)
-    if status is None:
-        del item["status"]
-    else:
-        item["status"] = status
+def test_response_custom_tool_output_validation_does_not_recurse():
+    item = {
+        "type": "custom_tool_call_output",
+        "call_id": "call-1",
+        "output": "result",
+        "status": "completed",
+    }
 
-    errors = _validate_conversation([item], "response")
-
-    assert errors == [
-        {
-            "path": "input[0].status",
-            "message": "final assistant message must have completed status",
-            "source": "trajectory",
-        }
-    ]
-
-
-def test_response_assistant_null_phase_is_accepted_without_mutation():
-    item = _assistant_message_with_phase(None)
-    original = copy.deepcopy(item)
-
-    assert _validate_conversation([item], "response") == []
-    assert item == original
-
-
-def test_response_final_assistant_final_answer_phase_is_accepted():
-    item = _assistant_message_with_phase("final_answer")
-
-    assert _validate_conversation([item], "response") == []
-
-
-def test_response_non_final_assistant_commentary_phase_is_accepted():
-    conversation = [
-        _assistant_message_with_phase("commentary"),
-        _assistant_message_with_phase("final_answer"),
-    ]
-
-    assert _validate_conversation(conversation, "response") == []
-
-
-def test_response_final_assistant_commentary_phase_is_rejected():
-    item = _assistant_message_with_phase("commentary")
-
-    errors = _validate_conversation([item], "response")
-
-    assert errors == [
-        {
-            "path": "input[0].phase",
-            "message": "final assistant message phase must be 'final_answer' or null",
-            "source": "trajectory",
-        }
-    ]
-
-
-def test_response_assistant_invalid_phase_has_schema_and_business_errors():
-    item = _assistant_message_with_phase("invalid")
-
-    errors = _validate_conversation([item], "response")
-
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "input[0]"),
-        ("trajectory", "input[0].phase"),
-    ]
-    assert "phase: 'invalid' is not one of" in errors[0]["message"]
-    assert "must be 'final_answer' or null" in errors[1]["message"]
-
-
-def test_response_assistant_null_phase_does_not_skip_content_validation():
-    item = _assistant_message_with_phase(None)
-    item["content"] = 42
-
-    errors = _validate_conversation([item], "response")
-
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "input[0]")
-    ]
-
-
-def test_response_reasoning_text_content_is_accepted_without_mutation():
-    item = _reasoning_item()
-    original = copy.deepcopy(item)
-
-    assert _validate_conversation([item], "response") == []
-    assert item == original
-
-
-def test_response_reasoning_text_blocks_are_still_validated():
-    item = _reasoning_item()
-    item["content"][0].pop("text")
-
-    errors = _validate_conversation([item], "response")
+    errors = _validate_conversation([_response_input_message()], [item], "response")
 
     assert len(errors) == 1
-    assert errors[0]["path"] == "input[0]"
-    assert errors[0]["source"] == "llm-comply.schema"
-    assert errors[0]["message"].startswith("content.0: ")
-    assert "'text' is a required property" in errors[0]["message"]
+    assert errors[0]["path"] == "output"
+    assert errors[0]["source"] == "jsonschema"
 
 
-def test_response_reasoning_other_fields_are_still_validated():
-    item = _reasoning_item()
-    item["summary"] = "invalid"
-
-    errors = _validate_conversation([item], "response")
+def test_chat_schema_error_names_the_failing_field():
+    errors = _validate_conversation(
+        [
+            {"role": "user", "content": "question"},
+            {"role": "tool", "content": "result", "tool_call_id": 123},
+        ],
+        {"role": "assistant", "content": "answer"},
+        "chat",
+    )
 
     assert len(errors) == 1
-    assert errors[0]["path"] == "input[0]"
-    assert "summary" in errors[0]["message"]
+    assert errors[0]["path"] == "input"
+    assert "tool_call_id: 123 is not of type 'string'" in errors[0]["message"]
 
 
-def test_response_reasoning_empty_content_is_accepted():
-    item = _reasoning_item()
-    item["content"] = []
+def test_chat_schema_error_points_at_the_content_part():
+    errors = _validate_conversation(
+        [{"role": "user", "content": [{"type": "input_image", "image_url": "x"}]}],
+        {"role": "assistant", "content": "answer"},
+        "chat",
+    )
 
-    assert _validate_conversation([item], "response") == []
-
-
-def test_response_reasoning_rejects_non_reasoning_content():
-    item = _reasoning_item()
-    item["content"] = [{"type": "output_text", "text": "not reasoning"}]
-
-    errors = _validate_conversation([item], "response")
-
-    assert errors
-    assert errors[0]["path"] == "input[0]"
+    assert len(errors) == 1
+    assert errors[0]["message"].startswith("0.content.0.")
 
 
-def test_response_null_reasoning_status_and_logprobs_are_accepted():
-    reasoning = {**_reasoning_item(), "id": "rs-1", "status": None}
-    message = _assistant_message_with_phase(None)
-    message["id"] = "msg-1"
-    message["content"][0].update({"annotations": [], "logprobs": None})
-    original = copy.deepcopy([reasoning, message])
+def test_response_unknown_item_type_is_rejected_by_schema():
+    errors = _validate_conversation(
+        [{"type": "unsupported", "id": "item-1"}],
+        [_response_output_message()],
+        "response",
+    )
 
-    assert _validate_conversation([reasoning, message], "response") == []
-    assert [reasoning, message] == original
-
-
-def test_response_relaxed_fields_validate_present_values():
-    reasoning = {**_reasoning_item(), "status": "invalid"}
-    message = _assistant_message_with_phase(None)
-    message["content"][0]["logprobs"] = 42
-
-    errors = _validate_conversation([reasoning, message], "response")
-
-    assert [error["path"] for error in errors] == ["input[0]", "input[1]"]
-    assert all(error["source"] == "llm-comply.schema" for error in errors)
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input"
+    assert errors[0]["source"] == "jsonschema"
 
 
 @pytest.mark.parametrize(
@@ -510,155 +472,48 @@ def test_response_relaxed_fields_validate_present_values():
         {"id": "item-1"},
     ],
 )
-def test_response_item_reference_is_accepted(item):
-    assert _validate_conversation([item], "response") == []
+def test_response_item_reference_is_accepted(item: dict[str, object]):
+    assert _validate_conversation([item], [_response_output_message()], "response") == []
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        pytest.param(
-            {"role": "tool", "content": "result"},
-            id="missing-tool-call-id",
-        ),
-        pytest.param(
-            {"role": "tool", "content": "result", "tool_call_id": None},
-            id="null-tool-call-id",
-        ),
-        pytest.param(
-            {"role": "tool", "content": "result", "tool_call_id": 123},
-            id="numeric-tool-call-id",
-        ),
-        pytest.param(
-            {"role": "assistant", "content": "answer", "tool_calls": "invalid"},
-            id="invalid-tool-calls-type",
-        ),
-    ],
-)
-def test_schema_validation_errors_are_not_duplicated(message: dict[str, object]):
-    errors = _chat_errors_for_message(message)
+@pytest.mark.parametrize("content", [None, "   "])
+def test_chat_null_or_blank_assistant_content_is_accepted(content: object):
+    record = _chat_record(response={"role": "assistant", "content": content})
 
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "messages[1]")
-    ]
+    _assert_valid_session(record)
 
 
-def test_null_assistant_content_is_accepted():
-    assert _chat_errors_for_message({"role": "assistant", "content": None}) == []
+@pytest.mark.parametrize("call_id", ["", "   "])
+def test_chat_blank_tool_call_id_is_allowed_by_new_schema(call_id: str):
+    record = _chat_record(
+        messages=[{"role": "user", "content": "question"}],
+        response=_chat_assistant_with_tool_call(call_id),
+    )
+
+    _assert_valid_session(record)
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        pytest.param(_assistant_with_tool_call_id(None), id="null"),
-        pytest.param(_assistant_with_tool_call_id(123), id="numeric"),
-    ],
-)
-def test_assistant_tool_call_id_has_schema_error(message):
-    errors = _chat_errors_for_message(message)
+def test_chat_empty_input_tool_calls_are_allowed_by_new_schema():
+    message = _chat_assistant_with_tool_call()
+    message["tool_calls"] = []
+    record = _chat_record(
+        messages=[{"role": "user", "content": "question"}, message],
+    )
 
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "messages[1]")
-    ]
+    _assert_valid_session(record)
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        pytest.param(
-            {"role": "tool", "content": "result", "tool_call_id": ""},
-            id="empty-tool-call-id",
-        ),
-        pytest.param(
-            {"role": "tool", "content": "result", "tool_call_id": "   "},
-            id="blank-tool-call-id",
-        ),
-        pytest.param(
-            _assistant_with_tool_call_id("   "),
-            id="blank-tool-call-id-in-assistant",
-        ),
-    ],
-)
-def test_project_does_not_add_blank_id_validation(message: dict[str, object]):
-    assert _chat_errors_for_message(message) == []
+@pytest.mark.parametrize("call_id", [None, 123])
+def test_chat_non_string_tool_call_id_has_schema_error(call_id: object):
+    errors = _validate_conversation(
+        [{"role": "user", "content": "question"}, _chat_assistant_with_tool_call(call_id)],
+        {"role": "assistant", "content": "answer"},
+        "chat",
+    )
 
-
-def test_empty_assistant_tool_call_id_has_schema_error():
-    errors = _chat_errors_for_message(_assistant_with_tool_call_id(""))
-
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "messages[1]")
-    ]
-    assert errors[0]["message"].startswith("tool_calls.0.id: ")
-
-
-@pytest.mark.parametrize(
-    ("message", "expected_prefix"),
-    [
-        pytest.param(
-            {"role": "assistant"},
-            # Rendered by _format_error, so the wording is ours to pin.
-            "has none of: content, tool_calls, function_call, refusal, "
-            "reasoning_content, reasoning, audio",
-            id="missing-assistant-content",
-        ),
-        pytest.param(
-            {"role": "assistant", "content": "answer", "tool_calls": []},
-            # Only the path is ours; jsonschema words the minItems message.
-            "tool_calls: ",
-            id="empty-tool-calls",
-        ),
-    ],
-)
-def test_assistant_payload_rule_is_enforced_by_schema(
-    message: dict[str, object], expected_prefix: str
-):
-    errors = _chat_errors_for_message(message)
-
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "messages[1]")
-    ]
-    assert errors[0]["message"].startswith(expected_prefix)
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        (
-            "tool_calls",
-            [
-                {
-                    "id": "call-1",
-                    "type": "function",
-                    "function": {"name": "lookup", "arguments": "{}"},
-                }
-            ],
-        ),
-        ("function_call", {"name": "lookup", "arguments": "{}"}),
-        ("refusal", "cannot answer"),
-        ("reasoning_content", "thinking"),
-        ("reasoning", "thinking"),
-        ("audio", {"id": "audio-1"}),
-    ],
-)
-def test_assistant_payload_fields_satisfy_missing_content(field, value):
-    assert _chat_errors_for_message({"role": "assistant", field: value}) == []
-
-
-def test_custom_tool_call_is_accepted():
-    message = {
-        "role": "assistant",
-        "content": "answer",
-        "tool_calls": [
-            {
-                "id": "call-1",
-                "type": "custom",
-                "custom": {"name": "lookup", "input": "{}"},
-            }
-        ],
-    }
-
-    assert _chat_errors_for_message(message) == []
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input"
+    assert "tool_calls.0.id" in errors[0]["message"]
 
 
 @pytest.mark.parametrize(
@@ -666,49 +521,38 @@ def test_custom_tool_call_is_accepted():
     [
         (
             {"id": "call-1", "type": "function", "function": {"name": "lookup"}},
-            "tool_calls.0.function: ",
+            "tool_calls.0.function: 'arguments' is a required property",
         ),
         (
             {"id": "call-1", "type": "custom", "custom": {"input": "{}"}},
-            "tool_calls.0.custom: ",
+            "tool_calls.0.custom: 'name' is a required property",
         ),
-        (
-            {"id": "call-1", "type": "unsupported"},
-            "tool_calls.0.type: ",
-        ),
+        ({"id": "call-1", "type": "unsupported"}, "tool_calls.0"),
     ],
 )
-def test_tool_call_shape_is_enforced_by_schema(call, expected):
-    message = {"role": "assistant", "content": "answer", "tool_calls": [call]}
-
-    errors = _chat_errors_for_message(message)
+def test_chat_tool_call_shape_is_enforced_by_input_schema(call: dict, expected: str):
+    message = _chat_assistant_with_tool_call()
+    message["tool_calls"] = [call]
+    errors = _validate_conversation(
+        [
+            {"role": "user", "content": "question"},
+            message,
+            {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+        ],
+        {"role": "assistant", "content": "answer"},
+        "chat",
+    )
 
     assert len(errors) == 1
-    assert errors[0]["source"] == "llm-comply.schema"
-    assert errors[0]["message"].startswith(expected)
+    assert errors[0]["path"] == "input"
+    assert expected in errors[0]["message"]
 
 
-def test_blank_assistant_content_is_not_checked_by_project():
-    record = _chat_record(response={"role": "assistant", "content": "   "})
-
-    _assert_valid_session(record)
-
-
-def test_assistant_tool_call_must_be_answered_immediately():
+def test_chat_assistant_tool_call_must_be_answered_immediately():
     record = _chat_record(
         messages=[
             {"role": "user", "content": "question"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call-1",
-                        "type": "function",
-                        "function": {"name": "lookup", "arguments": "{}"},
-                    }
-                ],
-            },
+            _chat_assistant_with_tool_call(),
             {"role": "user", "content": "interrupt"},
             {"role": "tool", "tool_call_id": "call-1", "content": "result"},
         ]
@@ -717,37 +561,43 @@ def test_assistant_tool_call_must_be_answered_immediately():
     _validation_warning(record, "has no matching tool response")
 
 
-def test_trailing_tool_call_in_final_response_is_allowed():
+def test_chat_trailing_tool_call_in_final_response_is_allowed():
     record = _chat_record(
         messages=[
             {"role": "user", "content": "question"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call-1",
-                        "type": "function",
-                        "function": {"name": "lookup", "arguments": "{}"},
-                    }
-                ],
-            },
+            _chat_assistant_with_tool_call(),
             {"role": "tool", "tool_call_id": "call-1", "content": "result"},
         ],
-        response={
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": "call-2",
-                    "type": "function",
-                    "function": {"name": "lookup", "arguments": "{}"},
-                }
-            ],
-        },
+        response=_chat_assistant_with_tool_call("call-2"),
     )
 
     _assert_valid_session(record)
+
+
+def test_chat_duplicate_tool_call_id_across_input_and_output_is_rejected():
+    record = _chat_record(
+        messages=[
+            {"role": "user", "content": "question"},
+            _chat_assistant_with_tool_call(),
+            {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+        ],
+        response=_chat_assistant_with_tool_call(),
+    )
+
+    message = _validation_warning(record, "duplicate tool call ID")
+
+    assert "path=output.tool_calls[0].id," in message
+
+
+def test_chat_tool_response_without_preceding_call_is_rejected():
+    record = _chat_record(
+        messages=[
+            {"role": "user", "content": "question"},
+            {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+        ]
+    )
+
+    _validation_warning(record, "no preceding assistant tool call matches")
 
 
 @pytest.mark.parametrize("role", ["system", "developer", "user"])
@@ -764,6 +614,130 @@ def test_chat_conversation_rejects_invalid_initial_role():
     )
 
     _validation_warning(record, "must start with")
+
+
+@pytest.mark.parametrize("status", ["in_progress", "incomplete"])
+def test_response_final_assistant_must_have_completed_status(status: str):
+    errors = _validate_conversation(
+        [_response_input_message()],
+        [_response_output_message(status=status)],
+        "response",
+    )
+
+    assert errors == [
+        {
+            "path": "output[0].status",
+            "message": "final assistant message must have completed status",
+            "source": "trajectory",
+        }
+    ]
+
+
+def test_response_final_assistant_missing_status_has_schema_and_business_errors():
+    output = _response_output_message()
+    del output["status"]
+
+    errors = _validate_conversation([_response_input_message()], [output], "response")
+
+    assert [(error["source"], error["path"]) for error in errors] == [
+        ("jsonschema", "output"),
+        ("trajectory", "output[0].status"),
+    ]
+
+
+@pytest.mark.parametrize("phase", [None, "final_answer"])
+def test_response_final_assistant_accepts_null_or_final_answer_phase(phase: object):
+    output = _response_output_message(phase=phase)
+    original = copy.deepcopy(output)
+
+    assert _validate_conversation([_response_input_message()], [output], "response") == []
+    assert output == original
+
+
+def test_response_non_final_assistant_commentary_phase_is_accepted():
+    commentary = _response_output_message(id="msg-commentary", phase="commentary")
+    final = _response_output_message(phase="final_answer")
+
+    assert _validate_conversation([_response_input_message()], [commentary, final], "response") == []
+
+
+def test_response_final_assistant_commentary_phase_is_rejected():
+    errors = _validate_conversation(
+        [_response_input_message()],
+        [_response_output_message(phase="commentary")],
+        "response",
+    )
+
+    assert errors == [
+        {
+            "path": "output[0].phase",
+            "message": "final assistant message phase must be 'final_answer' or null",
+            "source": "trajectory",
+        }
+    ]
+
+
+def test_response_assistant_invalid_phase_has_schema_and_business_errors():
+    errors = _validate_conversation(
+        [_response_input_message()],
+        [_response_output_message(phase="invalid")],
+        "response",
+    )
+
+    assert [(error["source"], error["path"]) for error in errors] == [
+        ("jsonschema", "output"),
+        ("trajectory", "output[0].phase"),
+    ]
+
+
+def test_response_reasoning_content_is_validated():
+    reasoning = _reasoning_item()
+    reasoning["content"][0].pop("text")
+
+    errors = _validate_conversation(
+        [reasoning],
+        [_response_output_message()],
+        "response",
+    )
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input"
+    assert "'text' is a required property" in errors[0]["message"]
+
+
+def test_response_reasoning_empty_content_is_accepted():
+    reasoning = _reasoning_item(content=[])
+
+    assert _validate_conversation([reasoning], [_response_output_message()], "response") == []
+
+
+def test_response_reasoning_rejects_non_reasoning_content():
+    reasoning = _reasoning_item(content=[{"type": "output_text", "text": "not reasoning"}])
+
+    errors = _validate_conversation([reasoning], [_response_output_message()], "response")
+
+    assert len(errors) == 1
+    assert errors[0]["path"] == "input"
+
+
+def test_response_function_output_without_preceding_call_is_rejected():
+    item = {
+        "id": "fco-1",
+        "type": "function_call_output",
+        "call_id": "call-1",
+        "output": "result",
+        "status": "completed",
+    }
+
+    errors = _validate_conversation([_response_input_message()], [item], "response")
+
+    assert errors == [
+        {
+            "path": "output[0].call_id",
+            "message": "no preceding function_call matches",
+            "source": "trajectory",
+        }
+    ]
 
 
 def test_error_details_are_bounded():
@@ -805,88 +779,56 @@ def test_validation_is_repeatable_and_does_not_mutate_input():
 
 def test_unknown_api_format_is_rejected_before_spec_loading():
     with pytest.raises(ValueError, match="unsupported api_format 'unsupported'"):
-        _validate_conversation([], "unsupported")
+        _validate_conversation([], [], "unsupported")
 
 
-def test_chat_schema_error_names_the_failing_field():
-    errors = _chat_errors_for_message({"role": "tool", "content": "result", "tool_call_id": 123})
-
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "messages[1]")
-    ]
-    assert "tool_call_id: 123 is not of type 'string'" in errors[0]["message"]
-
-
-def test_chat_schema_error_points_at_the_content_part():
-    conversation = [
-        {"role": "user", "content": [{"type": "input_image", "image_url": "x"}]},
-        {"role": "assistant", "content": "answer"},
-    ]
-
-    errors = _validate_conversation(conversation, "chat")
-
-    assert len(errors) == 1
-    assert errors[0]["message"].startswith("content.0.type: ")
-
-
-def test_response_unknown_item_type_is_rejected_by_schema():
-    errors = _validate_conversation([{"type": "unsupported", "id": "item-1"}], "response")
-
-    assert [(error["source"], error["path"]) for error in errors] == [
-        ("llm-comply.schema", "input[0]")
-    ]
-    assert "is not one of" in errors[0]["message"]
-
-
-def test_spec_rejects_missing_required_definitions():
-    path = Path(__file__).parents[2] / "tools" / "schema" / "openai_chat.json"
-
-    with pytest.raises(StageTransformError, match="missing ChatCompletionRequestNope"):
-        _Spec(str(path), {"ChatCompletionRequestNope"})
-
-
-@pytest.mark.parametrize("document", [{}, {"schemas": {}}, []])
-def test_spec_requires_a_nonempty_schemas_object(tmp_path, document: object):
+@pytest.mark.parametrize("document", [{}, {"input": {}}, {"input": {"type": "array"}}, []])
+def test_spec_requires_input_and_output_objects(tmp_path, document: object):
     path = tmp_path / "spec.json"
     path.write_text(json.dumps(document), encoding="utf-8")
 
-    with pytest.raises(_SpecError, match="has no 'schemas' object"):
-        _Spec(str(path), set())
+    with pytest.raises(_SpecError):
+        _Spec(str(path))
 
 
-def test_spec_rejects_invalid_schema_definitions(tmp_path):
+def test_spec_rejects_invalid_schema_section(tmp_path):
     path = tmp_path / "spec.json"
     path.write_text(
-        json.dumps({"schemas": {"Item": {"type": "invalid"}}}),
+        json.dumps({"input": {"type": "invalid"}, "output": {"type": "object"}}),
         encoding="utf-8",
     )
 
-    with pytest.raises(_SpecError, match="definition 'Item' is invalid"):
-        _Spec(str(path), {"Item"})
+    with pytest.raises(_SpecError, match="section 'input' is invalid"):
+        _Spec(str(path))
 
 
-def test_spec_keeps_keywords_next_to_a_reference(tmp_path):
+def test_spec_resolves_section_references_from_the_document_root(tmp_path):
     path = tmp_path / "spec.json"
     path.write_text(
         json.dumps(
             {
-                "schemas": {
-                    "Mode": {"type": "string", "enum": ["strict"]},
-                    "Item": {
-                        "type": "object",
-                        "properties": {
-                            "mode": {"$ref": "#/schemas/Mode", "description": "mode"},
+                "input": {
+                    "type": "array",
+                    "items": {"$ref": "#/input/$defs/Item"},
+                    "$defs": {
+                        "Mode": {"type": "string", "enum": ["strict"]},
+                        "Item": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {"$ref": "#/input/$defs/Mode", "description": "mode"},
+                            },
                         },
                     },
-                }
+                },
+                "output": {"type": "object"},
             }
         ),
         encoding="utf-8",
     )
-    spec = _Spec(str(path), {"Item"})
+    spec = _Spec(str(path))
 
-    assert spec.validate({"mode": "lenient"}, "Item") == [
-        "mode: 'lenient' is not one of ['strict']"
+    assert spec.validate([{"mode": "lenient"}], "input") == [
+        "0.mode: 'lenient' is not one of ['strict']"
     ]
 
 
@@ -917,7 +859,7 @@ def test_spec_errors_emit_spec_invalid_warning(monkeypatch):
         RuntimeError("validator failed"),
     ],
 )
-def test_execution_errors_emit_unavailable_warning(monkeypatch, error):
+def test_execution_errors_emit_unavailable_warning(monkeypatch, error: Exception):
     def fail_validation(*args):
         raise error
 
