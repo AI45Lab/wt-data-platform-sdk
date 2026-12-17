@@ -27,8 +27,9 @@ def compute_session_metrics(
     """Compute one parent ``(job_id, session_id)`` row without performing I/O.
 
     All real landing rows, including side chains and rows from multiple
-    ``sub_job_id`` shards, must be supplied by the caller. Message history is
-    never scanned for tool calls; only each row's new response is inspected.
+    ``sub_job_id`` shards, must be supplied by the caller. Rows with an
+    explicitly non-200 HTTP status are excluded. Message history is never
+    scanned for tool calls; only each row's new response is inspected.
     """
     accumulator = SessionMetricsAccumulator(job_id, session_id)
     for row in landing_rows:
@@ -53,18 +54,23 @@ class SessionMetricsAccumulator:
         self._tool_available = 0
         self._max_step_id: Optional[int] = None
 
-    def add_row(self, row: Mapping[str, object]) -> None:
+    def add_row(self, row: Mapping[str, object]) -> tuple[object, ...]:
+        """Accumulate one row, or return its non-200 statuses when skipped."""
         row_job_id = row.get("job_id")
         row_session_id = row.get("session_id")
         if row_job_id is not None and row_job_id != self.job_id:
             raise ValueError("landing row belongs to a different job_id")
         if row_session_id is not None and row_session_id != self.session_id:
             raise ValueError("landing row belongs to a different session_id")
+        metadata = _decode_json(row.get("meta_json"))
+        non_200_statuses = _non_200_status_codes(metadata)
+        if non_200_statuses:
+            return non_200_statuses
         if _is_placeholder(row.get("messages")):
-            return
+            return ()
 
         self._request_count += 1
-        token_value = _extract_token_value(row)
+        token_value = _extract_token_value(row, metadata=metadata)
         if token_value is not None:
             self._token_total += token_value
             self._token_available += 1
@@ -77,6 +83,7 @@ class SessionMetricsAccumulator:
             self._max_step_id is None or step_id > self._max_step_id
         ):
             self._max_step_id = step_id
+        return ()
 
     def finalize(self, *, updated_at_ms: int) -> dict[str, object]:
         if self._request_count:
@@ -161,6 +168,23 @@ def _is_placeholder(messages: object) -> bool:
     return isinstance(decoded, list) and not decoded
 
 
+def _non_200_status_codes(metadata: object) -> tuple[object, ...]:
+    if not isinstance(metadata, dict):
+        return ()
+    containers = [metadata]
+    containers.extend(
+        decoded
+        for key in ("env_state", "telemetry")
+        if isinstance((decoded := _decode_json(metadata.get(key))), dict)
+    )
+    return tuple(
+        container["status_code"]
+        for container in containers
+        if "status_code" in container
+        and _nonnegative_integer(container["status_code"]) != 200
+    )
+
+
 def _nonnegative_integer(value: object) -> Optional[int]:
     if isinstance(value, bool):
         return None
@@ -188,7 +212,11 @@ def _token_pair(container: object, input_name: str, output_name: str) -> Optiona
     return input_tokens + output_tokens
 
 
-def _extract_token_value(row: Mapping[str, object]) -> Optional[int]:
+def _extract_token_value(
+    row: Mapping[str, object],
+    *,
+    metadata: object = None,
+) -> Optional[int]:
     tokens_info = _decode_json(row.get("tokens_info"))
     for input_name, output_name in (
         ("prompt_tokens", "completion_tokens"),
@@ -200,19 +228,20 @@ def _extract_token_value(row: Mapping[str, object]) -> Optional[int]:
 
     # tokens_info is not populated by every writer yet. Fall back per row so
     # legacy and partially migrated jobs retain their existing behavior.
-    meta = _decode_json(row.get("meta_json"))
+    if metadata is None:
+        metadata = _decode_json(row.get("meta_json"))
     response = _decode_json(row.get("response"))
 
-    if isinstance(meta, dict):
-        direct = _token_pair(meta, "prompt_tokens", "completion_tokens")
+    if isinstance(metadata, dict):
+        direct = _token_pair(metadata, "prompt_tokens", "completion_tokens")
         if direct is not None:
             return direct
 
     usages = []
     if isinstance(response, dict):
         usages.append(response.get("usage"))
-    if isinstance(meta, dict) and isinstance(meta.get("response"), dict):
-        usages.append(meta["response"].get("usage"))
+    if isinstance(metadata, dict) and isinstance(metadata.get("response"), dict):
+        usages.append(metadata["response"].get("usage"))
 
     for usage in usages:
         for input_name, output_name in (

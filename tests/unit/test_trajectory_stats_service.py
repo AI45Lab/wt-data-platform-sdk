@@ -291,6 +291,34 @@ def test_update_session_metrics_does_not_read_or_update_categories():
     assert store.category_deletes == []
 
 
+def test_update_session_metrics_logs_and_excludes_non_200_records(monkeypatch):
+    successful = landing_row(JOB_ID, "s1", 1, 10)
+    successful["meta_json"]["status_code"] = 200
+    timed_out = landing_row(JOB_ID, "s1", 255, 999)
+    timed_out["meta_json"]["status_code"] = 504
+    client = FakeClient(landing_rows=[successful, timed_out])
+    store = FakeStore()
+    service = TrajectoryStatsService(client, store)
+    warnings = []
+    monkeypatch.setattr(
+        "wt_sdk.trajectory_stats.service.logger.warning",
+        lambda message, *args: warnings.append(message.format(*args)),
+    )
+
+    updated = service.update_session_metrics(
+        [(JOB_ID, "s1")],
+        updated_at_ms=UPDATED_AT_MS,
+    )
+
+    assert updated == 1
+    assert store.session_writes[0][0]["total_tokens"] == 10
+    assert store.session_writes[0][0]["total_steps"] == 1
+    assert warnings == [
+        f"TrajStatusNon200 job_id={JOB_ID} session_id=s1 "
+        "record_id=s1-255 status_codes=[504]"
+    ]
+
+
 def test_update_sessions_reads_tokens_info_and_prefers_it_over_legacy_usage():
     row = landing_row(JOB_ID, "s1", 1, 999)
     row["tokens_info"] = {"prompt_tokens": 7, "completion_tokens": 3}
