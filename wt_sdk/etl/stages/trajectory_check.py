@@ -206,36 +206,40 @@ class _Spec:
             union_path = tuple(error.absolute_path)
             error = min(
                 error.context,
-                key=lambda child: _error_branch_relevance(child, union_path),
+                key=lambda child: _Spec._error_branch_relevance(child, union_path),
             )
 
         path = ".".join(str(part) for part in error.absolute_path)
         return f"{path}: {error.message}" if path else error.message
 
+    @staticmethod
+    def _error_branch_relevance(
+        error: Any, union_path: tuple[Any, ...]
+    ) -> tuple[int, int, int]:
+        """Rank the best error in a branch by shape, discriminator, and specificity."""
+        while error.context:
+            nested_path = tuple(error.absolute_path)
+            error = min(
+                error.context,
+                key=lambda child: _Spec._error_branch_relevance(child, nested_path),
+            )
 
-def _error_branch_relevance(error: Any, union_path: tuple[Any, ...]) -> tuple[int, int, int]:
-    """Rank the best error in a branch by shape, discriminator, and specificity."""
-    while error.context:
-        nested_path = tuple(error.absolute_path)
-        error = min(
-            error.context,
-            key=lambda child: _error_branch_relevance(child, nested_path),
+        path = tuple(error.absolute_path)
+        container_mismatch = int(error.validator == "type" and path == union_path)
+        discriminator_error = int(
+            bool(path)
+            and path[-1] in ("type", "role")
+            and error.validator in ("const", "enum", "type")
         )
-
-    path = tuple(error.absolute_path)
-    container_mismatch = int(error.validator == "type" and path == union_path)
-    discriminator_error = int(
-        bool(path)
-        and path[-1] in ("type", "role")
-        and error.validator in ("const", "enum", "type")
-    )
-    if (
-        error.validator == "required"
-        and isinstance(error.instance, Mapping)
-        and {"type", "role"}.intersection(set(error.validator_value).difference(error.instance))
-    ):
-        discriminator_error = 1
-    return container_mismatch, discriminator_error, -len(path)
+        if (
+            error.validator == "required"
+            and isinstance(error.instance, Mapping)
+            and {"type", "role"}.intersection(
+                set(error.validator_value).difference(error.instance)
+            )
+        ):
+            discriminator_error = 1
+        return container_mismatch, discriminator_error, -len(path)
 
 
 @cache
