@@ -1711,8 +1711,7 @@
                     "id",
                     "type",
                     "role",
-                    "content",
-                    "status"
+                    "content"
                 ]
             },
             "OutputMessageContent": {
@@ -2739,9 +2738,7 @@
                 "type": "object",
                 "required": [
                     "type",
-                    "text",
-                    "annotations",
-                    "logprobs"
+                    "text"
                 ],
                 "title": "Output text",
                 "description": "A text output from the model."
@@ -8356,9 +8353,16 @@
                             }
                         ]
                     },
-                    "namespace": {
-                        "type": "string",
-                        "description": "The namespace of the function to run.\n"
+                    "namespace":{
+                        "anyOf":[
+                            {
+                                "type": "string",
+                                "description": "The namespace of the function to run.\n"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ]
                     },
                     "name": {
                         "type": "string",
@@ -8378,8 +8382,15 @@
                         ]
                     },
                     "async": {
-                        "type": "boolean",
-                        "description": "Whether the function tool call runs asynchronously.\n"
+                        "anyOf": [
+                            {
+                                "type": "boolean",
+                                "description": "Whether the function tool call runs asynchronously.\n"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ]
                     }
                 },
                 "required": [
@@ -9897,57 +9908,64 @@
                         "description": "The annotations of the text output."
                     },
                     "logprobs": {
-                        "items": {
-                            "properties": {
-                                "token": {
-                                    "type": "string"
-                                },
-                                "logprob": {
-                                    "type": "number"
-                                },
-                                "bytes": {
-                                    "items": {
-                                        "type": "number"
-                                    },
-                                    "type": "array"
-                                },
-                                "top_logprobs": {
-                                    "items": {
-                                        "properties": {
-                                            "token": {
-                                                "type": "string"
-                                            },
-                                            "logprob": {
+                        "anyOf": [
+                            {
+                                "items": {
+                                    "properties": {
+                                        "token": {
+                                            "type": "string"
+                                        },
+                                        "logprob": {
+                                            "type": "number"
+                                        },
+                                        "bytes": {
+                                            "items": {
                                                 "type": "number"
                                             },
-                                            "bytes": {
-                                                "items": {
-                                                    "type": "number"
-                                                },
-                                                "type": "array"
-                                            }
+                                            "type": "array"
                                         },
-                                        "type": "object",
-                                        "required": [
-                                            "token",
-                                            "logprob",
-                                            "bytes"
-                                        ],
-                                        "title": "Top log probability",
-                                        "description": "The top log probability of a token."
+                                        "top_logprobs": {
+                                            "items": {
+                                                "properties": {
+                                                    "token": {
+                                                        "type": "string"
+                                                    },
+                                                    "logprob": {
+                                                        "type": "number"
+                                                    },
+                                                    "bytes": {
+                                                        "items": {
+                                                            "type": "number"
+                                                        },
+                                                        "type": "array"
+                                                    }
+                                                },
+                                                "type": "object",
+                                                "required": [
+                                                    "token",
+                                                    "logprob",
+                                                    "bytes"
+                                                ],
+                                                "title": "Top log probability",
+                                                "description": "The top log probability of a token."
+                                            },
+                                            "type": "array"
+                                        }
                                     },
-                                    "type": "array"
-                                }
+                                    "type": "object",
+                                    "required": [
+                                        "token",
+                                        "logprob",
+                                        "bytes",
+                                        "top_logprobs"
+                                    ]
+                                },
+                                "type": "array"
                             },
-                            "type": "object",
-                            "required": [
-                                "token",
-                                "logprob",
-                                "bytes",
-                                "top_logprobs"
-                            ]
-                        },
-                        "type": "array"
+                            {
+                                "type": "null"
+                            }
+                        ]
                     }
                 },
                 "type": "object",

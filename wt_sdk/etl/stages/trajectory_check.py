@@ -368,12 +368,11 @@ def _validate_response_conversation(
     known_calls: dict[str, str] = {}
     responded_calls: set[str] = set()
     pending_calls: dict[str, str] = {}
-    final_index = len(response) - 1
 
     for section, items in (("input", messages), ("output", response)):
         for index, item in enumerate(items):
             path = f"{section}[{index}]"
-            is_final = section == "output" and index == final_index
+            is_final = section == "output"
             item_type = item.get("type")
 
             # Calls and their outputs may arrive in parallel batches, so pending
