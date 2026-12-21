@@ -33,6 +33,7 @@ class FakeSession:
         self.last_delete_kwargs: Optional[Dict[str, Any]] = None
         self.last_update_kwargs: Optional[Dict[str, Any]] = None
         self.last_upsert_kwargs: Optional[Dict[str, Any]] = None
+        self.upsert_calls: List[Dict[str, Any]] = []
         self.filter_calls: List[Dict[str, Any]] = []
         self.created_indexes: List[Dict[str, Any]] = []
         self.optimized_partitions: List[Dict[str, Any]] = []
@@ -203,6 +204,7 @@ class FakeSession:
             "partition": partition,
             "insert_missing": insert_missing,
         }
+        self.upsert_calls.append(dict(self.last_upsert_kwargs))
         existing = self.rows.setdefault(table_name, [])
         for incoming in records:
             match = next(
@@ -1706,19 +1708,105 @@ def test_landing_partial_upsert_submits_only_provided_columns(
     assert other_key_record.source_updated_at == 123
 
 
-def test_landing_partial_upsert_rejects_heterogeneous_field_sets(monkeypatch):
+@pytest.mark.parametrize("updated_reward", [0.5, None])
+def test_landing_partial_upsert_groups_heterogeneous_field_sets(
+    monkeypatch,
+    updated_reward,
+):
+    fake_session = FakeSession(attach_df_timing=False)
+    monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
+    monkeypatch.setattr(sdk_time, "now_ms", lambda: 1_900_000_000_456)
+    client = WTGatewayClient(GatewayConfig(tables=TableConfig(landing_table="landing_test")))
+    fake_session.rows["landing_test"] = [
+        {
+            "job_id": "job-1",
+            "id": "landing-1",
+            "created_at": 100,
+            "messages": '{"content":"first"}',
+            "is_terminal": False,
+            "step_reward": 0.1,
+        },
+        {
+            "job_id": "job-1",
+            "id": "landing-2",
+            "created_at": 100,
+            "messages": '{"content":"second"}',
+            "is_terminal": False,
+            "step_reward": 0.1,
+        },
+    ]
+    records = [
+        LandingRecord(
+            dataset_type="RL",
+            id="landing-1",
+            created_at=999,
+            source_updated_at=123,
+            job_id="job-1",
+            is_terminal=True,
+        ),
+        LandingRecord(
+            dataset_type="RL",
+            id="landing-2",
+            created_at=999,
+            source_updated_at=123,
+            job_id="job-1",
+            step_reward=updated_reward,
+        ),
+    ]
+
+    client.upsert_landing_batch(records, insert_missing=False)
+
+    assert len(fake_session.upsert_calls) == 2
+    calls_by_id = {
+        str(call["datas"]["id"].iloc[0]): call
+        for call in fake_session.upsert_calls
+    }
+    terminal_columns = set(calls_by_id["landing-1"]["datas"].columns)
+    reward_columns = set(calls_by_id["landing-2"]["datas"].columns)
+    assert "is_terminal" in terminal_columns
+    assert "step_reward" not in terminal_columns
+    assert "step_reward" in reward_columns
+    assert "is_terminal" not in reward_columns
+    for columns in (terminal_columns, reward_columns):
+        assert {"id", "job_id", "sub_job_id", "source_updated_at"} <= columns
+        assert "created_at" not in columns
+        assert "messages" not in columns
+
+    stored = {row["id"]: row for row in fake_session.rows["landing_test"]}
+    assert stored["landing-1"]["is_terminal"] is True
+    assert stored["landing-1"]["step_reward"] == 0.1
+    assert stored["landing-2"]["is_terminal"] is False
+    if updated_reward is None:
+        assert pd.isna(stored["landing-2"]["step_reward"])
+    else:
+        assert stored["landing-2"]["step_reward"] == updated_reward
+    assert stored["landing-1"]["messages"] == '{"content":"first"}'
+    assert stored["landing-2"]["messages"] == '{"content":"second"}'
+    assert stored["landing-1"]["created_at"] == 100
+    assert stored["landing-2"]["created_at"] == 100
+    assert {row["source_updated_at"] for row in stored.values()} == {1_900_000_000_456}
+    assert [record.source_updated_at for record in records] == [123, 123]
+
+
+def test_landing_partial_upsert_rejects_duplicate_keys_across_field_sets(monkeypatch):
     fake_session = FakeSession(attach_df_timing=False)
     monkeypatch.setattr(client_module.dldb, "connect", lambda db_uri, **kwargs: fake_session)
     client = WTGatewayClient(GatewayConfig(tables=TableConfig(landing_table="landing_test")))
     records = [
-        LandingRecord(dataset_type="RL", id="landing-1", created_at=100, job_id="job-1",
-                      is_terminal=True),
-        LandingRecord(dataset_type="RL", id="landing-2", created_at=100, job_id="job-1",
-                      step_reward=0.5),
+        LandingRecord(
+            dataset_type="RL", id="landing-1", created_at=100, job_id="job-1",
+            is_terminal=True,
+        ),
+        LandingRecord(
+            dataset_type="RL", id="landing-1", created_at=100, job_id="job-1",
+            step_reward=0.5,
+        ),
     ]
 
-    with pytest.raises(ValueError, match="same set of fields"):
+    with pytest.raises(ValueError, match="duplicate match keys"):
         client.upsert_landing_batch(records, insert_missing=False)
+
+    assert fake_session.upsert_calls == []
 
 
 def test_serving_partial_upsert_patches_only_provided_columns(monkeypatch):

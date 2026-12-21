@@ -131,6 +131,53 @@ def test_partial_landing_upsert_same_bucket_is_one_call(monkeypatch):
     assert len(call["datas"]) == 2
 
 
+def test_partial_landing_upsert_groups_by_field_set_and_bucket(monkeypatch):
+    client, session = _client_with_recorder(monkeypatch)
+    job_id = "mixed-route-job"
+    shard_a, shard_b = plan_shards(job_id, 2)
+    bucket_a = landing_bucket_for(shard_a)
+    bucket_b = landing_bucket_for(shard_b)
+    assert bucket_a != bucket_b
+
+    def record(record_id, sub_job_id, **updates):
+        return LandingRecord(
+            dataset_type="RL",
+            id=record_id,
+            created_at=100,
+            job_id=job_id,
+            sub_job_id=sub_job_id,
+            **updates,
+        )
+
+    client.upsert_landing_batch(
+        [
+            record("landing-1", shard_a, is_terminal=True),
+            record("landing-2", shard_a, is_terminal=False),
+            record("landing-3", shard_a, step_reward=0.5),
+            record("landing-4", shard_b, is_terminal=True),
+        ],
+        insert_missing=False,
+    )
+
+    assert len(session.upsert_calls) == 3
+    routed = {}
+    for call in session.upsert_calls:
+        columns = set(call["datas"].columns)
+        update_kind = "terminal" if "is_terminal" in columns else "reward"
+        assert ("step_reward" in columns) == (update_kind == "reward")
+        key = (call["partition"], update_kind)
+        routed[key] = list(call["datas"]["id"])
+        assert call["kwargs"] == {"insert_missing": False}
+        assert "messages" not in columns
+        assert "created_at" not in columns
+
+    assert routed == {
+        (bucket_a, "terminal"): ["landing-1", "landing-2"],
+        (bucket_b, "terminal"): ["landing-4"],
+        (bucket_a, "reward"): ["landing-3"],
+    }
+
+
 def test_full_landing_upsert_stays_unpartitioned(monkeypatch):
     client, session = _client_with_recorder(monkeypatch)
     job_id = "route-job"

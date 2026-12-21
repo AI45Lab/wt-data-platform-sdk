@@ -870,6 +870,24 @@ class WTGatewayClient:
             columns.update(("job_id", "serving_updated_at"))
         return [field.name for field in schema if field.name in columns]
 
+    @staticmethod
+    def _group_partial_landing_by_fields(
+        records: List[Any],
+        match_columns: Sequence[str],
+        schema: Any,
+    ) -> List[tuple[List[int], List[str]]]:
+        """Group record indexes by their effective partial-update schema."""
+        groups: Dict[tuple, List[int]] = {}
+        for index, record in enumerate(records):
+            columns = WTGatewayClient._partial_update_columns(
+                [record],
+                match_columns,
+                schema,
+                "landing",
+            )
+            groups.setdefault(tuple(columns), []).append(index)
+        return [(indexes, list(key)) for key, indexes in groups.items()]
+
     def _group_partial_upsert_by_partition(
         self,
         dataframe: pd.DataFrame,
@@ -952,94 +970,110 @@ class WTGatewayClient:
             return
 
         # Select caller fields before normalization/stamping adds SDK-managed
-        # fields to model_fields_set on the internal copies.
-        partial_columns = (
-            self._partial_update_columns(source_records, columns, schema, table)
-            if not insert_missing
-            else None
-        )
+        # fields to model_fields_set on the internal copies. Landing partial
+        # batches may contain different field sets; each dldb call remains
+        # rectangular, with one schema per effective field set.
+        if insert_missing:
+            write_groups = [(list(range(len(source_records))), None)]
+        elif table == "landing":
+            write_groups = self._group_partial_landing_by_fields(
+                source_records,
+                columns,
+                schema,
+            )
+        else:
+            write_groups = [(
+                list(range(len(source_records))),
+                self._partial_update_columns(source_records, columns, schema, table),
+            )]
 
         if table == "landing":
+            # Normalize once so every internal group shares one write time.
             normalized_records = self._prepare_landing_write(
                 source_records,
                 touch_source_updated_at=touch_source_updated_at,
             )
-            batch = LandingRecordBatch(records=normalized_records)
             to_arrow = landing_batch_to_arrow
         else:
             normalized_records = self._with_serving_publish_time(source_records)
-            # Records are already validated, or deliberately model_construct-ed
-            # by migration tools. Do not re-run model validators and regenerate
-            # explicitly preserved legacy dt/timestamps/blob_manifest values.
-            batch = ServingRecordBatch.model_construct(records=normalized_records)
             to_arrow = serving_batch_to_arrow
 
-        if partial_columns is not None:
-            # Build the Arrow table from the reduced schema directly. A
-            # full-schema conversion followed by ``select`` would still
-            # allocate arrays for every wide JSON/list column before handing
-            # the short frame to dldb.
-            partial_schema = pa.schema(
-                [field for field in schema if field.name in partial_columns]
-            )
-            arrow_table = to_arrow(batch, partial_schema)
-        else:
-            arrow_table = to_arrow(batch, schema)
+        # Build every frame before the first write. Reduced schemas avoid
+        # allocating arrays for wide JSON/list columns omitted by a group.
+        arrow_tables = []
+        for indexes, partial_columns in write_groups:
+            group_records = [normalized_records[index] for index in indexes]
+            if table == "landing":
+                batch = LandingRecordBatch(records=group_records)
+            else:
+                # Records are already validated, or deliberately
+                # model_construct-ed by migration tools. Do not re-run model
+                # validators and regenerate preserved legacy field values.
+                batch = ServingRecordBatch.model_construct(records=group_records)
+            write_schema = schema
+            if partial_columns is not None:
+                write_schema = pa.schema(
+                    [field for field in schema if field.name in partial_columns]
+                )
+            arrow_tables.append(to_arrow(batch, write_schema))
 
-        dataframe = arrow_table.to_pandas(types_mapper=pd.ArrowDtype)
         info = self._get_table_info(table)
         # Only pass the flag when opting into partial mode so the default
         # path stays compatible with dldb versions that lack the parameter.
         upsert_kwargs = {} if insert_missing else {"insert_missing": False}
-        # Partial upserts route per HASH bucket with partition= so dldb
-        # >= 1.1.11 opens buckets by name instead of LISTing the bucket root on
-        # every call. Falls back to one plain call when bucketing is unavailable
-        # (older dldb, non-HASH table, missing partition column).
-        groups = (
-            self._group_partial_upsert_by_partition(
-                dataframe,
-                info["table_name"],
-                self.LANDING_PARTITION_KEY
-                if table == "landing"
-                else self.SERVING_PARTITION_KEY,
+        upsert_partitions = []
+        for arrow_table in arrow_tables:
+            dataframe = arrow_table.to_pandas(types_mapper=pd.ArrowDtype)
+            # Partial upserts route per HASH bucket with partition= so dldb
+            # >= 1.1.11 opens buckets by name instead of LISTing the bucket
+            # root on every call. Falls back to a plain call per field set
+            # when bucketing is unavailable.
+            groups = (
+                self._group_partial_upsert_by_partition(
+                    dataframe,
+                    info["table_name"],
+                    self.LANDING_PARTITION_KEY
+                    if table == "landing"
+                    else self.SERVING_PARTITION_KEY,
+                )
+                if not insert_missing
+                else None
             )
-            if not insert_missing
-            else None
-        )
-        if groups is None:
-            self._session_for_table(info["table_name"]).upsert(
-                info["table_name"],
-                columns=columns,
-                datas=dataframe,
-                **upsert_kwargs,
-            )
-        else:
-            for partition, group_dataframe in groups:
+            if groups is None:
                 self._session_for_table(info["table_name"]).upsert(
                     info["table_name"],
                     columns=columns,
-                    datas=group_dataframe,
-                    partition=partition,
+                    datas=dataframe,
                     **upsert_kwargs,
                 )
+            else:
+                upsert_partitions.extend(partition for partition, _ in groups)
+                for partition, group_dataframe in groups:
+                    self._session_for_table(info["table_name"]).upsert(
+                        info["table_name"],
+                        columns=columns,
+                        datas=group_dataframe,
+                        partition=partition,
+                        **upsert_kwargs,
+                    )
         self._log_dldb_timing(
             "upsert",
             self._extract_dldb_last_call(),
             table_name=info["table_name"],
             extra={
-                "input_rows": len(arrow_table),
+                "input_rows": len(source_records),
                 "api": f"upsert_{table}_batch",
                 "match_columns": columns,
                 "insert_missing": insert_missing,
                 **(
-                    {"upsert_partitions": [partition for partition, _ in groups]}
-                    if groups is not None
+                    {"upsert_partitions": upsert_partitions}
+                    if upsert_partitions
                     else {}
                 ),
             },
         )
         logger.info(
-            f"Successfully upserted {len(arrow_table)} records to {table} table "
+            f"Successfully upserted {len(source_records)} records to {table} table "
             f"via DLDB wrapper using match columns {columns}"
             + ("" if insert_missing else " (partial, insert_missing=False)")
         )
@@ -1280,8 +1314,9 @@ class WTGatewayClient:
         buckets are created.  ``created_at``, ``dt`` and ``serving_updated_at``
         are never written. ``source_updated_at`` is refreshed at write time by
         default; pass ``touch_source_updated_at=False`` only when preserving a
-        historical timestamp or replaying the same business change. All records
-        in one batch must provide the same set of fields.
+        historical timestamp or replaying the same business change. Landing
+        batches may provide different field sets; the SDK groups records by
+        effective fields before issuing partial upserts.
         """
         self._upsert_batch(
             "landing",
