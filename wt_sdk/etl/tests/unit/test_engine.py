@@ -1,4 +1,5 @@
 import re
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -762,6 +763,54 @@ def test_landing_job_discovery_reads_only_completed_session_markers():
     assert summary.source_rows == 6
     assert "is_session_completed = true" in client.query_calls[0]["filter_query"]
     assert len(client.query_calls) == 3
+
+
+def test_session_batch_releases_previous_batch_before_next_load(monkeypatch):
+    class WeakrefRow(dict):
+        pass
+
+    rows = [
+        _row(id="row-1", session_id="session-1", _bucket=3),
+        _row(id="row-2", session_id="session-2", _bucket=3),
+    ]
+    engine = ETLEngine(FakeGatewayClient(rows), session_batch_size=1)
+    pipeline = load_pipeline("landing_to_serving_pipeline")
+    original_load = engine._load_session_batch
+    original_transform = engine._transform_loaded_session
+    row_refs = []
+    result_refs = []
+
+    def load_batch(*args, **kwargs):
+        assert all(ref() is None for ref in row_refs + result_refs)
+        loaded = original_load(*args, **kwargs)
+        wrapped = {
+            key: [WeakrefRow(row) for row in session_rows]
+            for key, session_rows in loaded.items()
+        }
+        row_refs[:] = [
+            weakref.ref(row)
+            for session_rows in wrapped.values()
+            for row in session_rows
+        ]
+        return wrapped
+
+    def transform_session(*args, **kwargs):
+        transformed = original_transform(*args, **kwargs)
+        result_refs.append(weakref.ref(transformed))
+        return transformed
+
+    monkeypatch.setattr(engine, "_load_session_batch", load_batch)
+    monkeypatch.setattr(engine, "_transform_loaded_session", transform_session)
+
+    summary = engine._process_session_keys(
+        pipeline,
+        [SessionKey(rows[0]["job_id"], f"session-{number}") for number in (1, 2)],
+        dry_run=True,
+        refresh_latest=False,
+    )
+
+    assert summary.sessions_processed == 2
+    assert all(ref() is None for ref in row_refs + result_refs)
 
 
 def test_bucket_scan_refreshes_latest_snapshot_only_once():

@@ -888,6 +888,12 @@ class ETLEngine:
                             summary.sink_duration_ms += _elapsed_ms(sink_started_ns)
                     for result in persisted:
                         summary.add_session(result, dry_run=dry_run)
+                # Release batch-local payloads before evaluating the next load.
+                rows_by_key = {}
+                transformed = []
+                persisted = []
+                rows = ()
+                result = None
                 checkout_latest = False
                 rss = self_rss_snapshot()
                 logger.info(
