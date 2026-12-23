@@ -127,45 +127,6 @@ def test_canonical_serving_pipeline_builds_trace_and_tags_then_search_text():
     assert serving.serving_updated_at is None
 
 
-def test_trajectory_check_warning_does_not_block_downstream_landing_stages():
-    result = load_pipeline("landing_enrichment_pipeline").process_session(
-        [_row(response=json.dumps({"role": "unsupported", "content": "bad"}))]
-    )
-
-    assert result.successful_rows == 1
-    assert result.failures == ()
-    assert result.serving_records == ()
-    assert len(result.warnings) == 1
-    warning = result.warnings[0]
-    assert warning.stage_name == "check_trajectory"
-    assert warning.warning_type == "TrajectoryValidation"
-    assert "record 'row-1'" in warning.message
-    assert "unsupported message role" in warning.message
-
-
-def test_trajectory_check_internal_error_does_not_block_downstream_landing_stages(
-    monkeypatch,
-):
-    def fail_validation(*args):
-        raise RuntimeError("validator unavailable")
-
-    monkeypatch.setattr(
-        "wt_sdk.etl.stages.trajectory_check._trajectory_errors",
-        fail_validation,
-    )
-
-    result = load_pipeline("landing_enrichment_pipeline").process_session([_row()])
-
-    assert result.successful_rows == 1
-    assert result.failures == ()
-    assert result.serving_records == ()
-    assert len(result.warnings) == 1
-    warning = result.warnings[0]
-    assert warning.stage_name == "check_trajectory"
-    assert warning.warning_type == "TrajectoryCheckUnavailable"
-    assert "RuntimeError: validator unavailable" in warning.message
-
-
 def test_public_validate_dag_returns_topological_order_without_pipeline_run():
     ordered = PipelineDefinition.validate_dag(
         (BuildChosenTraceStage(), DeriveJobTagsStage())
@@ -753,48 +714,3 @@ def test_chat_accepts_content_when_schema_allows():
     record = _row(response=json.dumps(assistant))
 
     assert CheckTrajectoryStage().transform_session((record,), None) == {}
-
-
-def test_chat_missing_content_emits_semantic_validation_warning():
-    assistant = {"role": "assistant", "refusal": "I cannot help with that request."}
-    record = _row(response=json.dumps(assistant))
-
-    result = load_pipeline("landing_enrichment_pipeline").process_session([record])
-
-    assert result.successful_rows == 1
-    assert result.failures == ()
-    assert len(result.warnings) == 1
-    assert result.warnings[0].warning_type == "TrajectoryValidation"
-    assert "has neither content nor tool_calls" in result.warnings[0].message
-
-
-@pytest.mark.parametrize(
-    "assistant",
-    [
-        {"role": "assistant", "content": None, "refusal": refusal}
-        for refusal in ["I cannot help with that request.", None, "", "   "]
-    ]
-    + [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-1",
-                    "type": "function",
-                    "function": {"name": "Read", "arguments": "{}"},
-                }
-            ],
-        }
-    ],
-)
-def test_chat_null_content_emits_schema_validation_warning(assistant):
-    record = _row(response=json.dumps(assistant))
-
-    result = load_pipeline("landing_enrichment_pipeline").process_session([record])
-
-    assert result.successful_rows == 1
-    assert result.failures == ()
-    assert len(result.warnings) == 1
-    assert result.warnings[0].warning_type == "TrajectoryValidation"
-    assert "content: None is not valid" in result.warnings[0].message

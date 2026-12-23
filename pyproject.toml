@@ -35,14 +35,14 @@ dependencies = [
 # ETL-specific third-party dependencies must be declared here, never in the
 # core dependency list.
 etl = [
-    "llm-comply>=0.5.0,<0.6",
+    "jsonschema>=4.0.0",
 ]
 dev = [
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.0",
     "black>=23.11.0",
     "ruff>=0.1.6",
-    "llm-comply>=0.5.0,<0.6",
+    "jsonschema>=4.0.0",
 ]
 
 [project.scripts]
@@ -67,6 +67,12 @@ exclude = [
     "wt_data_platform_sdk.egg-info*",
     "tests*",
     "wt_sdk.etl.tests*",
+]
+
+[tool.setuptools.package-data]
+"wt_sdk.etl.tools" = [
+    "schema/chat.json",
+    "schema/response.json"
 ]
 
 [tool.black]
